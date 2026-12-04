@@ -273,12 +273,16 @@ pub fn task_branch_of(
     if let Some(branch) = tx.task_branch_override(project, task)? {
         return Ok(branch);
     }
-    // A task keeps the branch its first attempt was told, whichever lane works
-    // on it now (Lawrence M2 F-71: T-126 moved from web to align, and its
-    // rework named `align/t126`, a branch that never existed).
+    // A task keeps the branch of its first handed-in attempt, whichever lane
+    // works on it now (Lawrence M2 F-71: T-126 moved from web to align, and its
+    // rework named `align/t126`, a branch that never existed). An attempt that
+    // never handed in may have pushed nothing: a task moved after one works on
+    // its new lane's branch (spider M1.1 T-33: material was sent to
+    // `spider/base/t33`, which never existed, and waited two hours).
     let first_lane = tx
         .attempts_of_task(project, task)?
         .into_iter()
+        .filter(|attempt| attempt.candidate.is_some())
         .min_by_key(|attempt| attempt.n)
         .and_then(|attempt| {
             attempt
@@ -954,6 +958,42 @@ mod tests {
             .read(|tx| task_branch_of(tx, &conventions, "p", "align", "T-9"))
             .unwrap();
         assert_eq!(branch, "web/t9");
+    }
+
+    /// spider M1.1 T-33: a task moved after an attempt that never handed in
+    /// works on the new lane's branch: the old one may never have existed.
+    #[test]
+    fn a_task_moved_before_any_hand_in_takes_the_new_lanes_branch() {
+        let mut store = world();
+        let conventions = crate::config::Conventions::default();
+        store
+            .write(|tx| {
+                tx.insert_attempt(&gear_store::AttemptRow {
+                    session_ref: None,
+                    session_cli: None,
+                    session_action: None,
+                    sent_at: None,
+                    project: "p".into(),
+                    task: "T-9".into(),
+                    n: 1,
+                    seat: "p:web".into(),
+                    generation: 1,
+                    contract_version: 1,
+                    adopted_version: 1,
+                    pending_update: None,
+                    state: gear_model::AttemptState::Abandoned,
+                    candidate: None,
+                    report: None,
+                    safe_point: None,
+                    started: NOW,
+                    updated: NOW,
+                })
+            })
+            .unwrap();
+        let branch = store
+            .read(|tx| task_branch_of(tx, &conventions, "p", "align", "T-9"))
+            .unwrap();
+        assert_eq!(branch, "align/t9");
     }
 }
 
