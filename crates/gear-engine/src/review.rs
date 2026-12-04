@@ -5948,6 +5948,39 @@ review = [{ model = "gpt-6.1-sol", cli = "codex", args = ["-c", "model_reasoning
 
     /// v0.4.8: a hand-in in a project without `[temps]` reaches the captain —
     /// once per attempt, on the thread `verdict:<task>:<attempt>`.
+    /// Local mode: the review packet names no remote. The diff is read from
+    /// the local integration branch, and the review commit stays on the
+    /// review's own branch: nothing to fetch, nothing to push.
+    #[test]
+    fn a_local_mode_review_packet_names_no_remote_and_no_push() {
+        let packet = review_packet(
+            "T-1",
+            1,
+            1,
+            1,
+            "goal",
+            "accept",
+            "done",
+            "bar",
+            "abc123",
+            &Origin::Local,
+            "dev",
+            false,
+            "review/t1",
+            "heat/t1",
+            "review(T-1): {what}",
+            "/wt",
+            "",
+            "",
+            "",
+        );
+        assert!(packet.contains("`git diff dev...abc123`"), "{packet}");
+        assert!(packet.contains("commit it on `review/t1`"), "{packet}");
+        for word in ["origin", "fetch", "pull", "git push"] {
+            assert!(!packet.contains(word), "{word:?} in {packet}");
+        }
+    }
+
     #[test]
     fn a_hand_in_without_reviewers_tells_the_captain_once_per_attempt() {
         let mut store = world(CONFIG_NO_REVIEWERS);

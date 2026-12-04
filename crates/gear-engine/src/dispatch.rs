@@ -1962,6 +1962,50 @@ mod tests {
         }
     }
 
+    /// Local mode: a packet names no remote, so a lane told to fetch, pull or
+    /// push to a remote that does not exist never has to improvise. It starts
+    /// from the local integration branch and commits.
+    #[test]
+    fn local_mode_packets_name_no_remote_and_no_push() {
+        let first = first_attempt_text(
+            "T-1",
+            1,
+            "heat/t1",
+            &Origin::Local,
+            "dev",
+            "`gear --show T-1`",
+        );
+        assert!(
+            first.contains("git switch -c heat/t1 dev (if it exists already: git switch heat/t1)"),
+            "{first}"
+        );
+        let rework = assign_text("T-1", 2, 1, "heat/t1", &Origin::Local, "`gear --show T-1`");
+        let resume = resume_text(
+            "T-1",
+            2,
+            1,
+            "heat/t1",
+            &Origin::Local,
+            "dev",
+            "`gear --show T-1`",
+        );
+        assert!(resume.contains("merge dev into it first"), "{resume}");
+        for text in [&first, &rework, &resume] {
+            assert!(text.contains("git switch"), "{text}");
+            for word in ["origin", "fetch", "pull", "git push"] {
+                assert!(!text.contains(word), "{word:?} in {text}");
+            }
+        }
+        let notice = dirty_home_notice(
+            r#"{"task":"T-1","count":1,"paths":["a.txt"]}"#,
+            "T-1",
+            "heat/t1",
+            &Origin::Local,
+        )
+        .unwrap();
+        assert!(!notice.contains("push"), "{notice}");
+    }
+
     /// The exact wording of the three packets (T-553 adds the resume).
     #[test]
     fn the_three_packet_writings() {

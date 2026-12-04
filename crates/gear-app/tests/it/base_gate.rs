@@ -533,6 +533,60 @@ fn the_integration_branch_is_fetched_through_the_projects_remote() {
     );
 }
 
+/// Local mode (`remote = ""`): a fresh `git init` repository with no remote
+/// at all, the lane in a linked worktree of it. The hand-in is checked against
+/// the local integration branch and the local task branch; nothing is fetched,
+/// and a refusal asks for a commit, never a push.
+#[test]
+fn a_local_mode_hand_in_is_checked_against_the_local_branches() {
+    let scratch = tempfile::tempdir().unwrap();
+    let main = scratch.path().join("main");
+    std::fs::create_dir_all(&main).unwrap();
+    git(&main, &["init", "-q", "-b", "main"]);
+    commit(&main, "README.md", "one");
+    git(&main, &["branch", "dev"]);
+    let lane = scratch.path().join("lane");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "heat/t1",
+            lane.to_str().unwrap(),
+            "dev",
+        ],
+    );
+    let candidate = commit(&lane, "a.txt", "work");
+    let local = gear_app::origin::Origin::Local;
+
+    require_current_base(&lane, &local, "dev", &candidate, 0).unwrap();
+    gear_app::base::require_pushed(&lane, &local, "heat/t1", &candidate).unwrap();
+
+    // A commit that is on no task branch is refused, asking for a commit.
+    git(&lane, &["switch", "-q", "--detach"]);
+    let stray = commit(&lane, "b.txt", "stray");
+    let err = gear_app::base::require_pushed(&lane, &local, "heat/t1", &stray).unwrap_err();
+    assert_eq!(err.code, ErrorCode::BadFormat);
+    assert!(
+        err.detail.contains("commit the work to heat/t1"),
+        "{}",
+        err.detail
+    );
+    assert!(!err.detail.contains("push"), "{}", err.detail);
+
+    // The local integration branch moved on: the candidate is behind it.
+    git(&main, &["switch", "-q", "dev"]);
+    commit(&main, "c.txt", "later");
+    let err = require_current_base(&lane, &local, "dev", &candidate, 0).unwrap_err();
+    assert!(
+        err.detail.contains("does not contain the current dev"),
+        "{}",
+        err.detail
+    );
+}
+
 // ---------------------------------------------------------------- the hand-in
 
 /// Project `p` with a started attempt on T-1, ready to be handed in.

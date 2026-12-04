@@ -41,7 +41,7 @@ The branch names, the remote and the voyage folder are configuration: a project 
 | `task_branch` | `{lane}/t{n}` | `{project}`, `{lane}`, `{n}` |
 | `review_branch` | `review/t{n}` | `{project}`, `{lane}`, `{n}` |
 | `seat_branch` | `{project}/{seat}/{voyage}` | `{project}`, `{seat}`, `{voyage}` (`between-voyages` when no voyage is under way) |
-| `remote` | `origin` | — (the git remote a hand-in is checked against) |
+| `remote` | `origin` | — (the git remote a hand-in is checked against; `""` is local mode: no remote, every hand-off is a local branch of the one repository and nothing is pushed — registration writes it for a repository with no remote, and `[github]` needs a remote) |
 | `voyage_dir` | `gear/voyages/{milestone}` | `{project}`, `{milestone}`; its `plan.md`, `reports/` and `reviews/` |
 | `merge_method` | `squash` | — (`squash`: one commit per task, a feature replays its tasks' commits; `merge`: merge commits) |
 | `merge_message` | `merge({task}): {source}` | `{project}`, `{task}`, `{source}` |
@@ -58,7 +58,7 @@ A lane's worktree holds only its repo (§9).
 
 ## 5. The lane's task loop
 
-0. **Start.** The delivery names the task, its branch and its packet: run `gear` first, then in the lane's repo (§9) `git fetch origin && git switch -c <branch> origin/<integration>` (or switch back to it for a rework). The delivery names `origin`; a project whose remote is called otherwise (`[conventions].remote`) fetches from that name.
+0. **Start.** The delivery names the task, its branch and its packet: run `gear` first, then in the lane's repo (§9) `git fetch origin && git switch -c <branch> origin/<integration>` (or switch back to it for a rework). The delivery names `origin`; a project whose remote is called otherwise (`[conventions].remote`) fetches from that name, and one in local mode names no remote: `git switch -c <branch> <integration>`.
 1. **Orient.** Read the packet completely (goal, acceptance, the voyage's `done:`/`bar:`), the files it names, the recent history of the area.
    **You implement; you never design.** When the packet is unclear, contradicts the design or a message, or you catch yourself weighing two readings, stop at once and ask (§6) with your default, then go on with the default. A design question is the captain's work, not yours.
 2. **Reproduce before fixing** a bug. If you cannot observe it, your model is wrong: ask.

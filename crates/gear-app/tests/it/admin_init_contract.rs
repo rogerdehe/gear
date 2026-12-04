@@ -1062,6 +1062,39 @@ fn a_second_project_on_one_repo_gets_its_own_integration_branch_by_default() {
     assert_eq!(gear_app::admin::with_own_integration(&beta, &again), None);
 }
 
+/// Local mode by itself: registration writes `remote = ""` for a repository
+/// with no git remote at all. A config that names a remote keeps it (one the
+/// repository lacks stays an error, never a quiet local mode), and a
+/// repository with a remote is left as it is.
+#[test]
+fn a_repository_without_a_remote_gets_local_mode_by_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+
+    let text = project_on("alpha", &repo, "");
+    let filled = gear_app::admin::with_local_mode(&text).expect("local mode");
+    let parsed = gear_app::config::parse(&filled).unwrap();
+    assert!(parsed.conventions.remote.is_local());
+    assert_eq!(gear_app::config::validate(&parsed), vec![]);
+
+    let named = project_on("alpha", &repo, "remote = \"origin\"\n");
+    assert_eq!(gear_app::admin::with_local_mode(&named), None);
+
+    git(&["remote", "add", "origin", "/nowhere"]);
+    assert_eq!(gear_app::admin::with_local_mode(&text), None);
+}
+
 /// T-672: a model whose context window nobody knows — no `context_window_k`
 /// and a CLI that does not report one — is warned about, once per model, and
 /// never refused.

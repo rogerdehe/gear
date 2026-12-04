@@ -1620,6 +1620,26 @@ fn a_project_names_its_own_remote_and_voyage_folder() {
     assert_eq!(validate(&cfg), vec![], "a project may name its own layout");
 }
 
+/// Local mode: `remote = ""` is no remote at all, and the GitHub mode, which
+/// reads and writes through one, is refused with it.
+#[test]
+fn an_empty_remote_is_local_mode_and_refuses_the_github_mode() {
+    let local = MINIMAL.replace(GATE_LINE, "gate = \"make test\"\nremote = \"\"");
+    let cfg = parse(&local).unwrap();
+    assert_eq!(cfg.conventions.remote, gear_app::origin::Origin::Local);
+    assert!(cfg.conventions.remote.is_local());
+    assert_eq!(validate(&cfg), vec![], "local mode is valid");
+
+    let github = format!("{local}\n[github]\nrepo = \"o/r\"\nmerge = \"pr\"\n");
+    let cfg = parse(&github).unwrap();
+    let issues = validate(&cfg);
+    assert_eq!(fields(&issues), vec!["github"], "{issues:?}");
+    assert!(
+        issues[0].problem.contains("needs a git remote"),
+        "{issues:?}"
+    );
+}
+
 #[test]
 fn a_remote_and_a_voyage_folder_must_be_usable() {
     let with = |field: &str, value: &str| {

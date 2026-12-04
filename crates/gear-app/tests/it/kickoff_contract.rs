@@ -397,6 +397,20 @@ fn repo_at(dir: &std::path::Path, branch: &str) {
     }
 }
 
+/// Local mode by itself: kickoff in a repository with no git remote writes
+/// `remote = ""`, so the config never names an `origin` that is not there.
+#[test]
+fn the_skeleton_of_a_repository_without_a_remote_is_in_local_mode() {
+    let root = tempfile::tempdir().unwrap();
+    repo_at(root.path(), "main");
+
+    let text = kickoff::skeleton_for(&inventory(), Some(root.path()));
+
+    assert!(text.contains("remote = \"\""), "{text}");
+    let config = gear_app::config::parse(&text).expect("the skeleton is valid gear.toml");
+    assert!(config.conventions.remote.is_local());
+}
+
 /// T-54: the skeleton lists the repositories below the project's root, with
 /// the name of their directory, their path and the branch they are on.
 #[test]

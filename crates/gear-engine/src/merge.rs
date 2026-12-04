@@ -14055,6 +14055,99 @@ gate = "{gate}"
         ))
     }
 
+    /// A runner a local-mode merge must never ask: local mode moves the local
+    /// branches itself.
+    #[derive(Debug)]
+    struct NoRemote;
+
+    impl Remote for NoRemote {
+        fn push(&self, _dir: &Path, remote: &str, dst: &str) -> Result<(), String> {
+            panic!("local mode pushed {dst} to {remote}")
+        }
+
+        fn delete(&self, _dir: &Path, remote: &str, branch: &str) -> bool {
+            panic!("local mode deleted {branch} on {remote}")
+        }
+    }
+
+    /// Local mode (`remote = ""`): the merge reads the local branches, moves
+    /// the local integration branch with the guarded update and closes the
+    /// task's branches locally. Nothing reaches the remote.
+    #[test]
+    fn a_local_mode_merge_moves_the_local_integration_branch_and_closes_the_branches() {
+        let scratch = Scratch::new("local-merge");
+        let (worktree, head) = scratch.prepared();
+        // The person's checkout stands on nothing GEAR moves.
+        sh(&scratch.work, "git switch -q --detach");
+
+        let line = merge_retried_on(
+            "",
+            &worktree,
+            &repo("true"),
+            &op(&head),
+            &NoRemote,
+            &RetryWait::immediate(),
+        )
+        .unwrap();
+
+        assert!(line.contains("merged T-5 into dev"), "{line}");
+        assert!(line.contains("in the local repository"), "{line}");
+        let dev = sh(&scratch.work, "git log --format=%s refs/heads/dev");
+        assert!(dev.lines().any(|subject| subject == "task"), "{dev}");
+        // The remote is the fixture's, untouched: its dev has only the first
+        // commit.
+        assert_eq!(scratch.dev_log(), "dev");
+        for gone in ["heat/t5", "review/t5"] {
+            assert!(
+                !sh_ok(
+                    &scratch.work,
+                    &format!("git rev-parse -q --verify refs/heads/{gone}")
+                ),
+                "{gone} is closed locally"
+            );
+        }
+    }
+
+    /// Local mode never moves a branch a person has checked out: the merge
+    /// ends at once (no retry can clear it), names the worktree and the command
+    /// the person runs there, and the local integration branch stays.
+    #[test]
+    fn a_local_mode_merge_refuses_an_integration_branch_checked_out_elsewhere() {
+        let scratch = Scratch::new("local-checked-out");
+        let (worktree, head) = scratch.prepared();
+        let before = sh(&scratch.work, "git rev-parse refs/heads/dev");
+
+        let failed = merge_retried_on(
+            "",
+            &worktree,
+            &repo("true"),
+            &op(&head),
+            &NoRemote,
+            &RetryWait::immediate(),
+        )
+        .unwrap_err();
+
+        let work = fs::canonicalize(&scratch.work).unwrap();
+        assert!(
+            failed.reason.contains(&work.display().to_string()),
+            "{}",
+            failed.reason
+        );
+        assert!(
+            failed
+                .reason
+                .contains(&format!("git -C {} merge --ff-only", work.display())),
+            "{}",
+            failed.reason
+        );
+        assert_eq!(sh(&scratch.work, "git rev-parse refs/heads/dev"), before);
+        // The task branch is not closed: nothing landed.
+        assert!(sh_ok(
+            &scratch.work,
+            "git rev-parse -q --verify refs/heads/heat/t5"
+        ));
+    }
+
     /// A runner that fails its first push and then behaves like [`FetchRemote`]
     /// (T-107): the merge's retry of a failure that can clear, without a hook.
     #[derive(Debug)]
