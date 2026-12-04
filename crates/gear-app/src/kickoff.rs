@@ -3,7 +3,7 @@
 //!
 //! Read-only and silent: it writes nothing, starts nothing and touches no
 //! Herdr state. It only reads PATH, `opencode models` and
-//! `~/.codex/models_cache.json` — the inventory a kickoff proposes from
+//! `models_cache.json` of the Codex home — the inventory a kickoff proposes from
 //! (design/01: "no silent discovery", the user confirms every choice).
 
 use std::path::{Path, PathBuf};
@@ -399,10 +399,7 @@ impl Asker<'_> {
 
 /// Where Codex keeps the models it knows.
 fn codex_cache() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    home.join(".codex/models_cache.json")
+    gear_usage::codex_home().join("models_cache.json")
 }
 
 /// The model ids of `opencode models`: one per line, as printed.

@@ -10,8 +10,9 @@
 //! The evidence is the agent's own records: a round owns the sessions of its
 //! seat, and a session with usage records inside the round's window means the
 //! seat produced something. When the records cannot be read at all — the round
-//! has no session yet, or the seat's profile reads no usage log — the seat's
-//! own words decide: no message from the seat since the round began.
+//! has no session yet, the seat's profile reads no usage log, or no log of its
+//! sessions is found — the seat's own words decide: no message from the seat
+//! since the round began. An unreadable log is unknown, never zero.
 
 use std::collections::BTreeMap;
 
@@ -129,9 +130,9 @@ pub fn tick(
 ///
 /// The records of its agent decide it: none of the round's sessions has a
 /// usage record inside the round's window means the seat produced nothing.
-/// When the records cannot be read at all — the round has no session yet, or
-/// the seat's profile reads no usage log — the seat's own words decide: no
-/// message from the seat since the round began.
+/// When the records cannot be read at all — the round has no session yet, the
+/// seat's profile reads no usage log, or no log of its sessions is found — the
+/// seat's own words decide: no message from the seat since the round began.
 fn silent(
     store: &mut Store,
     project: &str,
@@ -141,12 +142,16 @@ fn silent(
     now: Ts,
 ) -> GearResult<bool> {
     let log = usage_log(store, seat, profiles)?;
-    if let Some(log) = log.filter(|_| !round.sessions.is_empty()) {
-        let produced = round.sessions.iter().any(|session| {
-            gear_usage::usage(log, session, round.start_at, now)
-                .is_some_and(|usage| usage.records > 0)
-        });
-        return Ok(!produced);
+    if let Some(log) = log {
+        let read: Vec<i64> = round
+            .sessions
+            .iter()
+            .filter_map(|session| gear_usage::usage(log, session, round.start_at, now))
+            .map(|usage| usage.records)
+            .collect();
+        if !read.is_empty() {
+            return Ok(read.iter().all(|records| *records == 0));
+        }
     }
     Ok(!spoke_since(store, project, seat, round)?)
 }
@@ -564,6 +569,46 @@ mod tests {
         let flagged = tick(&mut world.store, "p", &[idle()], &world.profiles, NOW).unwrap();
         assert_eq!(flagged, vec![SEAT.to_string()]);
         assert_eq!(alerts(&mut world).len(), 1);
+    }
+
+    /// A log that is not found is unknown, not zero: the seat's words decide
+    /// (spider M-148 and M-150: Codex lanes that reported every few minutes).
+    #[test]
+    fn a_round_whose_log_is_not_found_follows_the_words_of_the_seat() {
+        let missing = "/no/such/session.jsonl";
+        let mut world = the_world();
+        insert_round(&mut world, 1, NOW - 11 * 60, Some(missing));
+        world
+            .store
+            .write(|tx| {
+                tx.insert_message(&NewMessage {
+                    meta: None,
+                    project: "p".into(),
+                    thread: "T-1:1".into(),
+                    task: Some("T-1".into()),
+                    attempt: Some(1),
+                    sender: SEAT.into(),
+                    sender_gen: 1,
+                    recipient: CAPTAIN.into(),
+                    kind: MsgKind::Progress,
+                    urgent: false,
+                    body: "the real run is going".into(),
+                    reply_to: None,
+                    needs_ack: false,
+                    state: MsgState::Info,
+                    created: NOW - 300,
+                })?;
+                Ok(())
+            })
+            .unwrap();
+        let flagged = tick(&mut world.store, "p", &[idle()], &world.profiles, NOW).unwrap();
+        assert!(flagged.is_empty(), "{flagged:?}");
+
+        // Not a word either: silent.
+        let mut world = the_world();
+        insert_round(&mut world, 1, NOW - 11 * 60, Some(missing));
+        let flagged = tick(&mut world.store, "p", &[idle()], &world.profiles, NOW).unwrap();
+        assert_eq!(flagged, vec![SEAT.to_string()]);
     }
 
     /// The whole engine tick (review round 1, F1): a silent seat raises one
