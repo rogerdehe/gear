@@ -326,7 +326,7 @@ pub fn reclaim(
                 }
                 continue;
             }
-            match remove_worktree(&repo.path, project, &config.conventions.remote, &worktree) {
+            match remove_worktree(&repo.path, project, &config, &worktree) {
                 Ok(()) => {}
                 Err(reason) => {
                     // A worktree left for its reason (uncommitted changes,
@@ -594,8 +594,8 @@ fn tell_local_landing(
     let remotes = merge::git(dir, &["remote"]).unwrap_or_default();
     let next = match remotes.lines().map(str::trim).find(|name| !name.is_empty()) {
         Some(remote) => format!(
-            "A person publishes it: `git -C {} push {remote} {}`.",
-            repo.path, repo.integration
+            "A person publishes it: `git -C {} push {remote} {}`. Local mode never fetches either: before the next voyage, a person brings in what others merged there (`git -C {} fetch {remote}`, then merges it into {}).",
+            repo.path, repo.integration, repo.path, repo.integration
         ),
         None => "The repository has no remote, so this machine holds the only copy.".to_string(),
     };
@@ -1218,27 +1218,48 @@ fn project_worktrees(repo: &str, project: &str) -> Vec<ProjectWorktree> {
 /// loses nothing.
 ///
 /// Untracked files alone (what a gate or a check leaves in a project without a
-/// `.gitignore`, toylocal M-47) do not keep the merge worktree, which only the
-/// engine's gate writes in; another worktree keeps them and says so, so the
-/// captain sees at once that nothing tracked is lost.
+/// `.gitignore`, toylocal M-47) do not keep the worktree of the merge or of a
+/// reviewer: the gate writes in the one, and a reviewer's own work is the
+/// review it committed. A lane's or the captain's worktree keeps them and says
+/// so: there they may be work never added.
 fn remove_worktree(
     repo: &str,
     project: &str,
-    origin: &Origin,
+    config: &ProjectConfig,
     worktree: &ProjectWorktree,
 ) -> Result<(), String> {
+    let origin = &config.conventions.remote;
     let dir = Path::new(&worktree.path);
     let status = merge::git(dir, &["status", "--porcelain"])?;
     let lines: Vec<&str> = status.lines().filter(|l| !l.trim().is_empty()).collect();
     let untracked_only = !lines.is_empty() && lines.iter().all(|l| l.starts_with("??"));
-    let merge_worktree = dir.file_name().is_some_and(|name| {
-        name.to_string_lossy()
-            .starts_with(&format!("{project}-merge"))
-    }) || worktree
+    // The seat a worktree belongs to: `<project>-<seat>-…` by its folder,
+    // `<project>/<seat>/…` by its seat branch.
+    let name = dir
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let by_name = name
+        .strip_prefix(&format!("{project}-"))
+        .map(str::to_string);
+    let by_branch = worktree
         .branch
         .as_deref()
-        .is_some_and(|branch| branch.starts_with(&format!("{project}/merge/")));
-    if untracked_only && !merge_worktree {
+        .and_then(|branch| branch.strip_prefix(&format!("{project}/")))
+        .map(str::to_string);
+    let people = |rest: &str| {
+        rest.starts_with("captain")
+            || config.lanes.iter().any(|lane| {
+                rest == lane.name
+                    || rest.starts_with(&format!("{}-", lane.name))
+                    || rest.starts_with(&format!("{}/", lane.name))
+            })
+    };
+    let gear_only = by_name
+        .as_deref()
+        .or(by_branch.as_deref())
+        .is_some_and(|rest| !people(rest));
+    if untracked_only && !gear_only {
         let names: Vec<&str> = lines.iter().take(3).map(|l| l[2..].trim()).collect();
         return Err(format!("untracked files only: {}", names.join(", ")));
     }
