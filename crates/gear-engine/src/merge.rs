@@ -6607,7 +6607,7 @@ fn push_section(body: &mut String, lines: &[String], command: &str) {
 /// Whether every file `sha` changed since it left `integration` reads the
 /// same on `integration`: the branch's work is there, whatever commits carried
 /// it. A diff git cannot answer is not.
-fn content_on(dir: &Path, sha: &str, integration: &str) -> bool {
+pub(crate) fn content_on(dir: &Path, sha: &str, integration: &str) -> bool {
     let Ok(base) = git(dir, &["merge-base", sha, integration]) else {
         return false;
     };

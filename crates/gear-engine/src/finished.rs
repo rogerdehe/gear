@@ -326,7 +326,7 @@ pub fn reclaim(
                 }
                 continue;
             }
-            match remove_worktree(&repo.path, &config.conventions.remote, &worktree) {
+            match remove_worktree(&repo.path, project, &config.conventions.remote, &worktree) {
                 Ok(()) => {}
                 Err(reason) => {
                     // A worktree left for its reason (uncommitted changes,
@@ -517,9 +517,10 @@ pub fn reclaim(
             return Ok(None);
         }
         let body = format!(
-            "The voyage landed. GEAR removed what it could; {} worktree(s), branch(es) or Herdr workspace(s) of {project} are left: {}. A landed voyage keeps none: merge what is not on the integration branch, then remove each worktree with `git worktree remove`, delete each branch on the remote, and close each workspace with `herdr workspace close <id>`.",
+            "The voyage landed. GEAR removed what it could; {} worktree(s), branch(es) or Herdr workspace(s) of {project} are left: {}. A landed voyage keeps none: merge what is not on the integration branch, then remove each worktree with `git worktree remove`, delete each branch{}, and close each workspace with `herdr workspace close <id>`.",
             left.len(),
-            left.join(", ")
+            left.join(", "),
+            if config.conventions.remote.is_local() { "" } else { " on the remote" }
         );
         match &open {
             Some(item) if item.body == body => Ok(None),
@@ -1215,10 +1216,33 @@ fn project_worktrees(repo: &str, project: &str) -> Vec<ProjectWorktree> {
 /// In local mode there is no remote to compare with: the worktree's commits
 /// must be on another local branch, so removing the worktree and its branch
 /// loses nothing.
-fn remove_worktree(repo: &str, origin: &Origin, worktree: &ProjectWorktree) -> Result<(), String> {
+///
+/// Untracked files alone (what a gate or a check leaves in a project without a
+/// `.gitignore`, toylocal M-47) do not keep the merge worktree, which only the
+/// engine's gate writes in; another worktree keeps them and says so, so the
+/// captain sees at once that nothing tracked is lost.
+fn remove_worktree(
+    repo: &str,
+    project: &str,
+    origin: &Origin,
+    worktree: &ProjectWorktree,
+) -> Result<(), String> {
     let dir = Path::new(&worktree.path);
     let status = merge::git(dir, &["status", "--porcelain"])?;
-    if !status.trim().is_empty() {
+    let lines: Vec<&str> = status.lines().filter(|l| !l.trim().is_empty()).collect();
+    let untracked_only = !lines.is_empty() && lines.iter().all(|l| l.starts_with("??"));
+    let merge_worktree = dir.file_name().is_some_and(|name| {
+        name.to_string_lossy()
+            .starts_with(&format!("{project}-merge"))
+    }) || worktree
+        .branch
+        .as_deref()
+        .is_some_and(|branch| branch.starts_with(&format!("{project}/merge/")));
+    if untracked_only && !merge_worktree {
+        let names: Vec<&str> = lines.iter().take(3).map(|l| l[2..].trim()).collect();
+        return Err(format!("untracked files only: {}", names.join(", ")));
+    }
+    if !lines.is_empty() && !untracked_only {
         return Err("uncommitted changes".to_string());
     }
     let rev = worktree.branch.as_deref().unwrap_or("HEAD");
@@ -1237,7 +1261,12 @@ fn remove_worktree(repo: &str, origin: &Origin, worktree: &ProjectWorktree) -> R
             return Err("unpushed commits".to_string());
         }
     }
-    merge::git(Path::new(repo), &["worktree", "remove", &worktree.path])?;
+    let mut remove = vec!["worktree", "remove"];
+    if untracked_only {
+        remove.push("--force");
+    }
+    remove.push(&worktree.path);
+    merge::git(Path::new(repo), &remove)?;
     Ok(())
 }
 
@@ -1246,6 +1275,9 @@ fn remove_worktree(repo: &str, origin: &Origin, worktree: &ProjectWorktree) -> R
 fn branch_on_integration(repo: &str, config: &ProjectConfig, integration: &str, tip: &str) -> bool {
     let integration = config.conventions.remote.short(integration);
     gear_app::base::landed_in(Path::new(repo), &integration, tip).unwrap_or(false)
+        // By content too: a squash lands a branch's changes without its
+        // commits (toylocal M-47: a direction branch whose files are on dev).
+        || merge::content_on(Path::new(repo), tip, &integration)
 }
 
 /// The tip of a branch on the remote, if it is there (T-622); in local mode
@@ -2579,6 +2611,9 @@ merge_method = "merge"
         let mut landed = Landed::new("dirty");
         let merge = landed.root.path().join("merge");
         std::fs::write(merge.join("dirty.txt"), "x").unwrap();
+        // Staged: a change git tracks (untracked files alone do not keep the
+        // merge worktree).
+        sh(&merge, "git add dirty.txt");
         landed.reclaim(NOW + 600);
         assert!(merge.exists(), "the dirty worktree is kept");
         let item = landed
@@ -2588,6 +2623,25 @@ merge_method = "merge"
             .expect("the reclaim names the dirty worktree");
         assert!(item.body.contains("worktree"), "{}", item.body);
         assert!(item.body.contains("uncommitted changes"), "{}", item.body);
+    }
+
+    /// toylocal M-47: what a gate leaves untracked does not keep the merge
+    /// worktree, which only the engine's gate writes in.
+    #[test]
+    fn untracked_files_alone_do_not_keep_the_merge_worktree() {
+        let mut landed = Landed::new("untracked");
+        let merge = landed.root.path().join("merge");
+        let branch = sh(&merge, "git rev-parse --abbrev-ref HEAD");
+        assert!(branch.trim().starts_with("p/merge/"), "{branch}");
+        std::fs::create_dir_all(merge.join("__pycache__")).unwrap();
+        std::fs::write(merge.join("__pycache__/calc.pyc"), "x").unwrap();
+        landed.reclaim(NOW + 600);
+        assert!(!merge.exists(), "the merge worktree is removed");
+        let items = landed.items(RECLAIM_THREAD);
+        assert!(
+            items.iter().all(|item| !item.body.contains("worktree")),
+            "{items:?}"
+        );
     }
 
     /// T-622: the integration branch is deleted when its tip is on the release
