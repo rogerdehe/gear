@@ -579,6 +579,7 @@ pub fn tick(
             for round in tx.rounds_to_process(&project)? {
                 changed |= process(tx, &round, now)?;
             }
+            changed |= crate::task_overrun::scan(tx, &project, now)?;
             Ok(changed)
         })?;
         let _ = herdr;

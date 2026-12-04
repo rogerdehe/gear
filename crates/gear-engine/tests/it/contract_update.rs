@@ -229,19 +229,23 @@ fn two_bumps_before_the_lane_looks_give_one_delivery_with_the_latest() {
 }
 
 #[test]
-fn a_handed_in_attempt_is_not_nudged() {
+fn a_handed_in_attempt_is_told_once_and_stays_handed_in() {
     let mut s = world();
     s.write(|tx| submit_result(tx, "p", "T-1", 1, 1, "abc1234", "Report: r", T0 + 5))
         .unwrap();
     bump(&mut s, 0, "g2", "r1");
 
+    // The lane hears of the change at once, with no contract delivery: the
+    // attempt stays handed in and comes back as a rework on the new version.
     let mut herdr = idle_herdr();
-    let report = tick(&mut s, &mut herdr, &cfg(), T0 + 20).unwrap();
-    assert_eq!(report.intended.len(), 0, "{report:?}");
-    assert!(
-        herdr.prompts_to(LANE_PANE).is_empty(),
-        "a handed-in attempt is not nudged"
-    );
+    tick(&mut s, &mut herdr, &cfg(), T0 + 20).unwrap();
+    let delivers = s
+        .read(|tx| tx.ops_of_seat_kind("p:heat", OpKind::Deliver))
+        .unwrap();
+    assert!(delivers.is_empty(), "no delivery: {delivers:?}");
+    let prompts = herdr.prompts_to(LANE_PANE);
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(prompts[0].contains("under review on v1"), "{prompts:?}");
     assert_eq!(
         s.read(|tx| tx.get_attempt("p", "T-1", 1))
             .unwrap()

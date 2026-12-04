@@ -4110,6 +4110,11 @@ fn render_apply(result: &gear_app::plan::ApplyResult) -> String {
     for (id, version) in &result.contract_changed {
         lines.push(format!("contract {id} v{version}"));
     }
+    for (id, attempt) in &result.changed_under_review {
+        lines.push(format!(
+            "{id} attempt {attempt} was handed in on the old contract: its lane is told, and the attempt comes back as a rework on the new one (a new requirement is a new task)"
+        ));
+    }
     for id in &result.not_mentioned {
         lines.push(format!("not mentioned {id}"));
     }

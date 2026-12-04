@@ -29,6 +29,10 @@ pub struct ApplyResult {
     pub labels: Vec<(String, String)>,
     /// Existing tasks whose contract got a new version: (id, new version).
     pub contract_changed: Vec<(String, i64)>,
+    /// Of those, the tasks whose attempt was handed in: (id, attempt). Its
+    /// lane was told; the attempt comes back as a rework on the new version.
+    #[serde(default)]
+    pub changed_under_review: Vec<(String, i64)>,
     /// Non-terminal tasks the draft did not mention (kept, ranked after the listed ones).
     pub not_mentioned: Vec<String>,
     /// Verdicts settled by this apply, `<task> attempt <n> pass|fail`, in draft order (T-50).
@@ -1009,6 +1013,7 @@ fn apply_queue(
     // 6. writes.
     let mut created: Vec<String> = Vec::new();
     let mut contract_changed: Vec<(String, i64)> = Vec::new();
+    let mut changed_under_review: Vec<(String, i64)> = Vec::new();
     // M7.3: the tasks whose estimate this apply sets or changes, with it.
     let mut estimate_changes: Vec<(String, u32)> = Vec::new();
     let mut mentioned: BTreeSet<String> = BTreeSet::new();
@@ -1468,6 +1473,39 @@ fn apply_queue(
                             attempt.pending_update = Some(version);
                             attempt.updated = now;
                             tx.update_attempt(&attempt)?;
+                        } else if let Some(handed_in) = tx
+                            .attempts_of_task(project, id)?
+                            .into_iter()
+                            .rev()
+                            .find(|attempt| attempt.state == AttemptState::Submitted)
+                        {
+                            // A change to a handed-in task is told to its lane
+                            // at once: a pass on the old version cannot
+                            // complete the new one, so the attempt comes back
+                            // as a rework, and the lane learns now what it
+                            // will rework to, not after a review it cannot
+                            // pass.
+                            tx.insert_message(&NewMessage {
+                                meta: None,
+                                project: project.to_string(),
+                                thread: format!("{id}:contract"),
+                                task: Some(id.clone()),
+                                attempt: Some(handed_in.n),
+                                sender: by_seat.to_string(),
+                                sender_gen: by_gen,
+                                recipient: handed_in.seat.clone(),
+                                kind: MsgKind::Instruction,
+                                urgent: false,
+                                body: format!(
+                                    "{id} contract changed to v{version} while attempt {} is under review on v{}: that attempt comes back to you as a rework on v{version}. Read `gear --show {id}` now; keep working on your current task.",
+                                    handed_in.n, handed_in.adopted_version
+                                ),
+                                reply_to: None,
+                                needs_ack: false,
+                                state: MsgState::Open,
+                                created: now,
+                            })?;
+                            changed_under_review.push((id.clone(), handed_in.n));
                         }
                     }
                 }
@@ -2093,6 +2131,7 @@ fn apply_queue(
         created,
         labels: labels.into_iter().collect(),
         contract_changed,
+        changed_under_review,
         not_mentioned,
         settled,
         staffed,
@@ -5052,6 +5091,51 @@ gate = "true"
                 .unwrap()
                 .contract_version,
             2
+        );
+    }
+
+    #[test]
+    fn a_contract_changed_after_the_hand_in_is_told_to_the_lane_at_once() {
+        let mut s = world();
+        run(
+            &mut s,
+            &draft_text(
+                0,
+                "## NEW [must] lane=heat\ngoal: A\naccept: a\nestimate: 30\ndeps: -\n",
+            ),
+            "r1",
+        )
+        .unwrap();
+        s.write(|tx| {
+            testing::seed_active_seat(tx, "p", "heat", SeatRole::Lane, "w1:p9", "codex", NOW)?;
+            crate::tasks::start_attempt(tx, "p", "T-1", "p:heat", 1, NOW)?;
+            crate::tasks::on_delivery_confirmed(tx, "p", "T-1", 1, NOW)?;
+            crate::tasks::submit_result(tx, "p", "T-1", 1, 1, "abc123", "done", NOW + 60)
+        })
+        .unwrap();
+
+        let r = run(
+            &mut s,
+            &draft_text(
+                1,
+                "## T-1 [must] lane=heat\ngoal: A\naccept: a and b\ndeps: -\n",
+            ),
+            "r2",
+        )
+        .unwrap();
+
+        assert_eq!(r.changed_under_review, vec![("T-1".to_string(), 1)]);
+        let told = s
+            .read(|tx| tx.thread_messages("p", "T-1:contract"))
+            .unwrap();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].recipient, "p:heat");
+        assert!(
+            told[0]
+                .body
+                .contains("T-1 contract changed to v2 while attempt 1 is under review on v1"),
+            "{}",
+            told[0].body
         );
     }
 
