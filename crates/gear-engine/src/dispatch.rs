@@ -4,6 +4,7 @@
 
 use crate::delivery::FailedDelivery;
 use crate::observe::SeatObs;
+use gear_app::origin::Origin;
 use gear_herdr::ScreenFlag;
 use gear_model::GearResult;
 use gear_model::{AttemptState, MsgKind, MsgState, OpKind, SeatRole, SeatState, TaskState, Ts};
@@ -287,16 +288,25 @@ pub fn continue_text(task: &str, version: i64, packet: &str) -> String {
 /// lane's worktree may still be on the branch of its previous task, so the
 /// rework says how to get onto it (T-554, hull F-312: a rework was committed on
 /// the branch of the task before).
+///
+/// In local mode (no remote) the review stays on the review's own branch and
+/// there is nothing to pull: the rework only switches to the branch.
 pub fn assign_text(
     task: &str,
     attempt: i64,
     version: i64,
     branch: &str,
-    remote: &str,
+    origin: &Origin,
     packet: &str,
 ) -> String {
+    let pull = match origin.name() {
+        Some(remote) => {
+            format!(", then git pull --no-rebase {remote} {branch}: the review is committed on it")
+        }
+        None => String::new(),
+    };
     format!(
-        "Rework {task} attempt {attempt} (contract v{version}): the review failed your last attempt; what to fix is the Rework section at the top of your task packet. Branch: {branch}. Before you change anything: git switch {branch} (your worktree may still be on the branch of the task you did last), then git pull --no-rebase {remote} {branch}: the review is committed on it. Run `gear` first (it records that you got this). Task packet: {packet}. Read it before starting; report with gear send. After your result, end your turn: the next task comes when you are idle."
+        "Rework {task} attempt {attempt} (contract v{version}): the review failed your last attempt; what to fix is the Rework section at the top of your task packet. Branch: {branch}. Before you change anything: git switch {branch} (your worktree may still be on the branch of the task you did last){pull}. Run `gear` first (it records that you got this). Task packet: {packet}. Read it before starting; report with gear send. After your result, end your turn: the next task comes when you are idle."
     )
 }
 
@@ -314,15 +324,23 @@ pub fn assign_text(
 /// <branch>: the review is committed on it. Continue from what you pushed on
 /// <branch> (in your worktree); merge <remote>/<integration> into it first.
 /// Run `gear` first (…). …`
+///
+/// In local mode (no remote) nothing is pulled: the work is on the local
+/// branch, and the integration branch is merged by its own name.
 pub fn resume_text(
     task: &str,
     attempt: i64,
     version: i64,
     branch: &str,
-    remote: &str,
+    origin: &Origin,
     integration: &str,
     packet: &str,
 ) -> String {
+    let Some(remote) = origin.name() else {
+        return format!(
+            "Resume {task} attempt {attempt} (contract v{version}): it was set aside for more urgent work, not failed: there is no Rework section. Branch: {branch}. Before you change anything: git switch {branch} (your worktree may still be on the branch of the task you did last). Continue from what you committed on {branch}; merge {integration} into it first. Run `gear` first (it records that you got this). Task packet: {packet}. Read it before starting; report with gear send. After your result, end your turn: the next task comes when you are idle."
+        );
+    };
     format!(
         "Resume {task} attempt {attempt} (contract v{version}): it was set aside for more urgent work, not failed: there is no Rework section. Branch: {branch}. Before you change anything: git switch {branch} (your worktree may still be on the branch of the task you did last), then git pull --no-rebase {remote} {branch}: the review is committed on it. Continue from what you pushed on {branch} (in your worktree); merge {remote}/{integration} into it first. Run `gear` first (it records that you got this). Task packet: {packet}. Read it before starting; report with gear send. After your result, end your turn: the next task comes when you are idle."
     )
@@ -337,14 +355,22 @@ pub fn resume_text(
 ///
 /// The remote is the project's `[conventions].remote` (T-262): a team that
 /// calls it `upstream` reads its branches from there.
+///
+/// In local mode (no remote) the branch starts from the local integration
+/// branch, and nothing is fetched.
 pub fn first_attempt_text(
     task: &str,
     version: i64,
     branch: &str,
-    remote: &str,
+    origin: &Origin,
     integration: &str,
     packet: &str,
 ) -> String {
+    let Some(remote) = origin.name() else {
+        return format!(
+            "New task {task} (contract v{version}). Branch: {branch}. Before you read any repository file, start it from the integration branch: git switch -c {branch} {integration} (if it exists already: git switch {branch}). Commit your work to {branch}; there is no remote, so nothing is pushed. Run `gear` first (it records that you got this). Task packet: {packet}. Read it before starting; report with gear send. After your result, end your turn: the next task comes when you are idle."
+        );
+    };
     format!(
         "New task {task} (contract v{version}). Branch: {branch}. Before you read any repository file, start it from the integration branch: git fetch {remote} && git switch -c {branch} {remote}/{integration} (if it exists already: git switch {branch}). Run `gear` first (it records that you got this). Task packet: {packet}. Read it before starting; report with gear send. After your result, end your turn: the next task comes when you are idle."
     )
@@ -745,7 +771,22 @@ fn ensure_base_branch(
         return Ok(true);
     };
     let dir = std::path::Path::new(&repo);
-    match git_stdout(dir, &["ls-remote", "--heads", &remote, &base]) {
+    // Local mode: the base branch is a local branch, made from the local
+    // integration branch when it is not there yet.
+    let Some(remote) = remote.name() else {
+        if Origin::Local.tip(dir, &base).is_some() {
+            return Ok(true);
+        }
+        let integration_ref = Origin::Local.branch_ref(&integration);
+        return match gear_app::origin::move_branch(dir, &base, &integration_ref) {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                tell_captain_base(store, project, seat, task, &base, &error, now)?;
+                Ok(false)
+            }
+        };
+    };
+    match git_stdout(dir, &["ls-remote", "--heads", remote, &base]) {
         Ok(heads) if !heads.is_empty() => return Ok(true),
         Ok(_) => {}
         Err(error) => {
@@ -754,8 +795,8 @@ fn ensure_base_branch(
         }
     }
     let source = format!("{remote}/{integration}:refs/heads/{base}");
-    let created = git_stdout(dir, &["fetch", &remote, &integration])
-        .and_then(|_| git_stdout(dir, &["push", &remote, &source]));
+    let created = git_stdout(dir, &["fetch", remote, &integration])
+        .and_then(|_| git_stdout(dir, &["push", remote, &source]));
     match created {
         Ok(_) => Ok(true),
         Err(error) => {

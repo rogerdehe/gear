@@ -1061,7 +1061,8 @@ fn git_plan_state(repo: &str, plan_path: &str) -> Option<String> {
 
 /// The releases tagged in the checkout, newest first; `None` when git cannot
 /// answer. GEAR records no releases itself.
-fn git_releases(repo: &str, remote: &str, release: &str) -> Option<String> {
+fn git_releases(repo: &str, remote: &crate::origin::Origin, release: &str) -> Option<String> {
+    let branch = remote.short(release);
     let output = Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -1088,7 +1089,7 @@ fn git_releases(repo: &str, remote: &str, release: &str) -> Option<String> {
                 "log",
                 "-1",
                 "--format=%h %cs",
-                &format!("{remote}/{release}"),
+                &branch,
             ])
             .output()
             .ok()
@@ -1097,10 +1098,10 @@ fn git_releases(repo: &str, remote: &str, release: &str) -> Option<String> {
             .filter(|tip| !tip.is_empty());
         return Some(match tip {
             Some(tip) => format!(
-                "no v* tags; the release branch {remote}/{release} is at {tip} (GEAR records no releases itself)"
+                "no v* tags; the release branch {branch} is at {tip} (GEAR records no releases itself)"
             ),
             None => format!(
-                "no v* tags, and {remote}/{release} cannot be read here (GEAR records no releases itself)"
+                "no v* tags, and {branch} cannot be read here (GEAR records no releases itself)"
             ),
         });
     }

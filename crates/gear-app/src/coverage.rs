@@ -42,8 +42,9 @@ pub struct Coverage {
     pub off: Vec<Off>,
 }
 
-/// Whether `sha` is on `integration` in `repo`, fetched from `remote`.
-pub type OnIntegration<'a> = dyn Fn(&Repo, &str, &str) -> bool + 'a;
+/// Whether `sha` is on `integration` in `repo`, fetched from `remote` (read
+/// locally in local mode).
+pub type OnIntegration<'a> = dyn Fn(&Repo, &crate::origin::Origin, &str) -> bool + 'a;
 
 /// Build the coverage report of the caller's project.
 ///

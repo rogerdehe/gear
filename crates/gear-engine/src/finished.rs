@@ -15,6 +15,7 @@
 
 use crate::merge;
 use gear_app::config::{ProjectConfig, Repo};
+use gear_app::origin::Origin;
 use gear_herdr::{HerdrAct, Outcome};
 use gear_model::{GearResult, MsgKind, MsgState, TaskState, Ts};
 use gear_store::{Store, Tx};
@@ -282,6 +283,11 @@ pub fn reclaim(
     // T-585: the landing merges the captain's records before it names what is
     // left, so a captain only commits and pushes its branch before landing.
     let records = merge_records(store, herdr, project, &config, &milestone, now)?;
+    // Local mode: nothing was pushed, so the landing ends with the one step
+    // only a person takes.
+    if config.conventions.remote.is_local() {
+        tell_local_landing(store, project, &config, &milestone, now)?;
+    }
     // The landing retired its lanes and released its reviewers in the same
     // apply; their agents need a few ticks to get out. Until then a workspace
     // still holding one is not a leftover (Lawrence M-2942 named four, all
@@ -320,7 +326,7 @@ pub fn reclaim(
                 }
                 continue;
             }
-            match remove_worktree(&repo.path, &worktree) {
+            match remove_worktree(&repo.path, &config.conventions.remote, &worktree) {
                 Ok(()) => {}
                 Err(reason) => {
                     // A worktree left for its reason (uncommitted changes,
@@ -549,6 +555,78 @@ pub fn reclaim(
     Ok(changed.or(records))
 }
 
+/// The thread of a local-mode landing's last step: `local-landing:<milestone>`.
+fn local_landing_thread(milestone: &str) -> String {
+    format!("local-landing:{milestone}")
+}
+
+/// Local mode: the landing pushed nothing, so it ends with one captain item
+/// naming the integration branch, its commit and the command a person runs to
+/// publish it (the remote a person may push to, when the repository has one).
+/// Said once per landing, after the records are merged (an open records item
+/// says what holds them first).
+fn tell_local_landing(
+    store: &mut Store,
+    project: &str,
+    config: &ProjectConfig,
+    milestone: &str,
+    now: Ts,
+) -> GearResult<()> {
+    let thread = local_landing_thread(milestone);
+    let (told, records_open) = store.read(|tx| {
+        let told = !tx.thread_messages(project, &thread)?.is_empty();
+        let records_open = tx
+            .thread_messages(project, &records_thread(milestone))?
+            .iter()
+            .any(|message| message.state == MsgState::Open);
+        Ok((told, records_open))
+    })?;
+    if told || records_open {
+        return Ok(());
+    }
+    let repo = config.root_repo();
+    let dir = Path::new(&repo.path);
+    let Some(sha) = Origin::Local.tip(dir, &repo.integration) else {
+        return Ok(());
+    };
+    let short = &sha[..sha.len().min(10)];
+    let remotes = merge::git(dir, &["remote"]).unwrap_or_default();
+    let next = match remotes.lines().map(str::trim).find(|name| !name.is_empty()) {
+        Some(remote) => format!(
+            "A person publishes it: `git -C {} push {remote} {}`.",
+            repo.path, repo.integration
+        ),
+        None => "The repository has no remote, so this machine holds the only copy.".to_string(),
+    };
+    let body = format!(
+        "The voyage {milestone} landed in local mode: its work is on the local branch {} at {short} in {}, and nothing was pushed (`[conventions] remote = \"\"`). {next}",
+        repo.integration, repo.path
+    );
+    store.write(|tx| {
+        let Some(captain) = tx.captain_of(project)? else {
+            return Ok(());
+        };
+        tx.insert_message(&gear_store::NewMessage {
+            meta: None,
+            project: project.to_string(),
+            thread: thread.clone(),
+            task: None,
+            attempt: None,
+            sender: "engine".into(),
+            sender_gen: 0,
+            recipient: captain.id,
+            kind: MsgKind::System,
+            urgent: false,
+            body,
+            reply_to: None,
+            needs_ack: false,
+            state: MsgState::Open,
+            created: now,
+        })?;
+        Ok(())
+    })
+}
+
 /// The voyage this project last landed, if it was landed within the check's
 /// window: the newest finished voyage whose landing order
 /// `station <id>: land` was answered.
@@ -658,20 +736,10 @@ fn merge_records(
     // The fetch names every branch of the remote, as a merge's fetch does.
     // A remote that cannot be read is not a failure of the records: nothing
     // is written or deleted, and the next scan tries again.
-    if merge::git(
-        &dir,
-        &[
-            "fetch",
-            "--prune",
-            &config.conventions.remote,
-            &format!("+refs/heads/*:refs/remotes/{}/*", config.conventions.remote),
-        ],
-    )
-    .is_err()
-    {
+    // Local mode fetches nothing: the captain's branch is a local branch.
+    if config.conventions.remote.fetch_all(&dir).is_err() {
         return Ok(None);
     }
-    let theirs = format!("{}/{}", config.conventions.remote, branch);
     // T-619: the branch may appear again after the landing (a records apply
     // rewrote the plan). The meta remembers the tip it merged, so a new tip
     // is merged again and the same tip is left alone.
@@ -681,7 +749,7 @@ fn merge_records(
             "rev-parse",
             "--verify",
             "--quiet",
-            &format!("refs/remotes/{theirs}"),
+            &config.conventions.remote.branch_ref(&branch),
         ],
     )
     .ok()
@@ -720,16 +788,25 @@ fn merge_records(
             // while the landing asked for `lawrence/captain/M2`). Name the
             // captain branches the remote does have, so the captain can push
             // the records where the landing looks.
-            let branches = remote_captain_branches(&dir, &config.conventions.remote, project);
+            let remote = &config.conventions.remote;
+            let branches = remote_captain_branches(&dir, remote, project);
             if branches.is_empty() {
-                let reason = format!("there is no branch {branch} on the remote");
+                let reason = match remote.name() {
+                    Some(_) => format!("there is no branch {branch} on the remote"),
+                    None => format!("there is no branch {branch}"),
+                };
                 resolve_records(store, project, milestone, &reason, now)
             } else {
-                let error = format!(
-                    "no branch {branch} on {}; the remote has {}: push this voyage's records to {branch}",
-                    config.conventions.remote,
-                    branches.join(", ")
-                );
+                let error = match remote.name() {
+                    Some(name) => format!(
+                        "no branch {branch} on {name}; the remote has {}: push this voyage's records to {branch}",
+                        branches.join(", ")
+                    ),
+                    None => format!(
+                        "no branch {branch}; the repository has {}: commit this voyage's records on {branch}",
+                        branches.join(", ")
+                    ),
+                };
                 tell_records_failed(
                     store,
                     project,
@@ -756,18 +833,18 @@ fn merge_records(
 
 /// The remote's `<project>/captain/*` branches, the `<remote>/` prefix cut
 /// (T-710).
-fn remote_captain_branches(dir: &Path, remote: &str, project: &str) -> Vec<String> {
+fn remote_captain_branches(dir: &Path, remote: &Origin, project: &str) -> Vec<String> {
+    let prefix = remote.ref_prefix();
     let Ok(out) = merge::git(
         dir,
         &[
             "for-each-ref",
-            "--format=%(refname:short)",
-            &format!("refs/remotes/{remote}/{project}/captain/"),
+            "--format=%(refname)",
+            &format!("{prefix}{project}/captain/"),
         ],
     ) else {
         return Vec::new();
     };
-    let prefix = format!("{remote}/");
     out.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
@@ -790,16 +867,12 @@ fn records_step(
     now: Ts,
 ) -> GearResult<Recorded> {
     let dir = PathBuf::from(&repo.path);
-    let remote = config.conventions.remote.clone();
-    let theirs = format!("{remote}/{branch}");
+    let origin = config.conventions.remote.clone();
+    let remote = origin.label().to_string();
+    let theirs = origin.short(branch);
     if merge::git(
         &dir,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("refs/remotes/{theirs}"),
-        ],
+        &["rev-parse", "--verify", "--quiet", &origin.branch_ref(branch)],
     )
     .is_err()
     {
@@ -814,7 +887,7 @@ fn records_step(
             "rev-parse",
             "--verify",
             "--quiet",
-            &format!("refs/remotes/{remote}/{}", repo.integration),
+            &origin.branch_ref(&repo.integration),
         ],
     )
     .is_err()
@@ -831,7 +904,7 @@ fn records_step(
         &[
             "rev-list",
             "--count",
-            &format!("{remote}/{}..{theirs}", repo.integration),
+            &format!("{}..{theirs}", origin.short(&repo.integration)),
         ],
     ) {
         Ok(count) => count.trim().parse::<u64>().unwrap_or(0),
@@ -851,7 +924,7 @@ fn records_step(
         &[
             "diff",
             "--name-only",
-            &format!("{remote}/{}...{theirs}", repo.integration),
+            &format!("{}...{theirs}", origin.short(&repo.integration)),
         ],
     ) {
         Ok(paths) => paths,
@@ -901,7 +974,7 @@ fn records_step(
         Err(error) => return Ok(Recorded::Failed(error)),
     };
     let git = |args: &[&str]| merge::git_with_lock(work, args, Some(&lock));
-    let base = format!("{remote}/{}", repo.integration);
+    let base = origin.short(&repo.integration);
     if let Err(error) = git(&["reset", "--hard", &base]) {
         return Ok(Recorded::Failed(error));
     }
@@ -926,11 +999,14 @@ fn records_step(
             return Ok(Recorded::Failed(error));
         }
     }
-    if let Err(error) = git(&[
-        "push",
-        &remote,
-        &format!("HEAD:refs/heads/{}", repo.integration),
-    ]) {
+    // Local mode moves the local integration branch, guarded: never one a
+    // person has checked out, never past a merge that landed meanwhile.
+    let pushed = match origin.name() {
+        Some(name) => git(&["push", name, &format!("HEAD:refs/heads/{}", repo.integration)])
+            .map(|_| ()),
+        None => gear_app::origin::move_branch(work, &repo.integration, "HEAD"),
+    };
+    if let Err(error) = pushed {
         // Nothing landed: the worktree goes back to the remote tip, and the
         // branch is kept.
         let _ = git(&["reset", "--hard", &base]);
@@ -947,7 +1023,11 @@ fn delete_records_branch(dir: &Path, config: &ProjectConfig, project: &str, bran
     if !gear_app::base::gear_made_branch(config, project, branch) {
         return;
     }
-    let remote = config.conventions.remote.as_str();
+    // Local mode: the local branch only, and never while it is checked out.
+    let Some(remote) = config.conventions.remote.name() else {
+        let _ = gear_app::origin::delete_branch(dir, branch);
+        return;
+    };
     let _ = merge::git(dir, &["push", remote, "--delete", branch]);
     let _ = merge::git(dir, &["branch", "-D", branch]);
     let _ = merge::git(
@@ -978,9 +1058,17 @@ fn tell_records_failed(
             .into_iter()
             .find(|message| message.state == MsgState::Open))
     })?;
-    let body = format!(
-        "The voyage {milestone} landed, but the captain's records branch {branch} could not be merged into {integration}: {error}. Nothing was deleted: merge {integration} into {branch}, resolve it there and push it, and the next scan merges it."
-    );
+    // Local mode: a person's checkout holds the integration branch. The
+    // reason names the worktree and the command; the branch itself is fine.
+    let body = if error.contains(gear_app::origin::CHECKED_OUT) {
+        format!(
+            "The voyage {milestone} landed, but the captain's records branch {branch} could not be merged into {integration}: {error}. Nothing was deleted: once {integration} is not checked out there, the next scan merges it."
+        )
+    } else {
+        format!(
+            "The voyage {milestone} landed, but the captain's records branch {branch} could not be merged into {integration}: {error}. Nothing was deleted: merge {integration} into {branch}, resolve it there and push it, and the next scan merges it."
+        )
+    };
     store.write(|tx| match &open {
         Some(item) if item.body == body => Ok(None),
         Some(item) => {
@@ -1114,16 +1202,28 @@ fn project_worktrees(repo: &str, project: &str) -> Vec<ProjectWorktree> {
 /// T-618: remove a worktree of the project when it is clean (`git status
 /// --porcelain` empty) and its branch has nothing the remote does not have.
 /// Returns the reason it was kept.
-fn remove_worktree(repo: &str, worktree: &ProjectWorktree) -> Result<(), String> {
+///
+/// In local mode there is no remote to compare with: the worktree's commits
+/// must be on another local branch, so removing the worktree and its branch
+/// loses nothing.
+fn remove_worktree(repo: &str, origin: &Origin, worktree: &ProjectWorktree) -> Result<(), String> {
     let dir = Path::new(&worktree.path);
     let status = merge::git(dir, &["status", "--porcelain"])?;
     if !status.trim().is_empty() {
         return Err("uncommitted changes".to_string());
     }
     let rev = worktree.branch.as_deref().unwrap_or("HEAD");
-    let count = merge::git(dir, &["rev-list", "--count", rev, "--not", "--remotes"])?;
-    if count.trim() != "0" {
-        return Err("unpushed commits".to_string());
+    if origin.is_local() {
+        let own = format!("--exclude=refs/heads/{rev}");
+        let count = merge::git(dir, &["rev-list", "--count", rev, "--not", &own, "--branches"])?;
+        if count.trim() != "0" {
+            return Err("commits on no other branch".to_string());
+        }
+    } else {
+        let count = merge::git(dir, &["rev-list", "--count", rev, "--not", "--remotes"])?;
+        if count.trim() != "0" {
+            return Err("unpushed commits".to_string());
+        }
     }
     merge::git(Path::new(repo), &["worktree", "remove", &worktree.path])?;
     Ok(())
@@ -1132,13 +1232,16 @@ fn remove_worktree(repo: &str, worktree: &ProjectWorktree) -> Result<(), String>
 /// Whether the branch's tip is on the integration branch (M7.3): by ancestry,
 /// or through the `Gear-Candidate`/`Gear-Source` trailer of a squash commit.
 fn branch_on_integration(repo: &str, config: &ProjectConfig, integration: &str, tip: &str) -> bool {
-    let remote = &config.conventions.remote;
-    let integration = format!("{remote}/{integration}");
+    let integration = config.conventions.remote.short(integration);
     gear_app::base::landed_in(Path::new(repo), &integration, tip).unwrap_or(false)
 }
 
-/// The tip of a branch on the remote, if it is there (T-622).
-fn remote_branch_tip(repo: &str, remote: &str, branch: &str) -> Option<String> {
+/// The tip of a branch on the remote, if it is there (T-622); in local mode
+/// the local branch's.
+fn remote_branch_tip(repo: &str, remote: &Origin, branch: &str) -> Option<String> {
+    let Some(remote) = remote.name() else {
+        return Origin::Local.tip(Path::new(repo), branch);
+    };
     let out = std::process::Command::new("git")
         .args([
             "ls-remote",
@@ -1172,7 +1275,10 @@ fn delete_remote_branch(
             "{branch} is not a branch GEAR made: GEAR never deletes it"
         ));
     }
-    let remote = config.conventions.remote.as_str();
+    // Local mode: the local branch, guarded (never one checked out).
+    let Some(remote) = config.conventions.remote.name() else {
+        return gear_app::origin::delete_branch(Path::new(repo), branch);
+    };
     merge::git(Path::new(repo), &["push", remote, "--delete", branch])?;
     Ok(())
 }
@@ -1233,17 +1339,28 @@ fn upcoming_voyage(template: &str, project: &str, branch: &str) -> Option<String
 
 /// The project's branches on the remote (`<project>/…`), named with their tip:
 /// a landed voyage keeps none, the captain's home included.
-fn project_branches(repo: &str, remote: &str, project: &str) -> Vec<ProjectBranch> {
-    let Ok(out) = std::process::Command::new("git")
-        .args([
-            "ls-remote",
-            "--heads",
-            remote,
-            &format!("refs/heads/{project}/*"),
-        ])
-        .current_dir(repo)
-        .output()
-    else {
+fn project_branches(repo: &str, remote: &Origin, project: &str) -> Vec<ProjectBranch> {
+    // Local mode: the local branches, in the same `<sha> <ref>` lines.
+    let listed = match remote.name() {
+        Some(remote) => std::process::Command::new("git")
+            .args([
+                "ls-remote",
+                "--heads",
+                remote,
+                &format!("refs/heads/{project}/*"),
+            ])
+            .current_dir(repo)
+            .output(),
+        None => std::process::Command::new("git")
+            .args([
+                "for-each-ref",
+                "--format=%(objectname) %(refname)",
+                &format!("refs/heads/{project}/"),
+            ])
+            .current_dir(repo)
+            .output(),
+    };
+    let Ok(out) = listed else {
         return Vec::new();
     };
     if !out.status.success() {

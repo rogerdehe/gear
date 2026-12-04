@@ -54,7 +54,12 @@ pub enum Settled {
 /// `p/hull/home/x` at once) or merely beside it (`p/hull/home` beside
 /// `p/hull/M2`, which would otherwise be left behind). A ref of another name
 /// that is a folder of `new` is refused with its name, and nothing is touched.
-pub fn settle(dir: &str, old: &str, new: &str, remote: &str) -> Result<Settled, String> {
+pub fn settle(
+    dir: &str,
+    old: &str,
+    new: &str,
+    remote: &crate::origin::Origin,
+) -> Result<Settled, String> {
     if old == new {
         return Ok(Settled::Free);
     }
@@ -74,7 +79,8 @@ pub fn settle(dir: &str, old: &str, new: &str, remote: &str) -> Result<Settled, 
     Ok(Settled::Renamed {
         old: old.to_string(),
         new: new.to_string(),
-        remote: move_remote(dir, remote, old, new),
+        // Local mode: the renamed local branch is the only one.
+        remote: move_remote(dir, remote.as_config(), old, new),
     })
 }
 

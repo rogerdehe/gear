@@ -1354,10 +1354,20 @@ fn cmd_admin_init(
                 return Err(problem);
             }
         }
-        if read_config(config)? != text {
+        let file = gear_app::config::parse(&read_config(config)?).ok();
+        if file.as_ref().map(|file| &file.conventions.integration)
+            != Some(&parsed.conventions.integration)
+        {
             eprintln!(
                 "integration branch: {} (another project integrates into the default branch of this repository; registration writes it to the config)",
                 parsed.conventions.integration
+            );
+        }
+        if parsed.conventions.remote.is_local()
+            && file.is_some_and(|file| !file.conventions.remote.is_local())
+        {
+            eprintln!(
+                "local mode: the repository has no git remote, so every hand-off is a local branch (registration writes `remote = \"\"` to the config)"
             );
         }
         let lanes = parsed.lanes.len();
@@ -1479,7 +1489,9 @@ fn cmd_admin_init(
     store.write(|tx| tx.set_meta(&gear_app::admin::config_path_key(&r.project), &path))?;
     // The default integration branch (if one was filled in) goes back to the
     // file only once the store holds it.
-    if read_config(config)? != text {
+    let file = read_config(config)?;
+    if file != text {
+        let before = gear_app::config::parse(&file).ok();
         std::fs::write(config, &text).map_err(|e| {
             GearError::new(
                 gear_model::ErrorCode::BadFormat,
@@ -1487,11 +1499,23 @@ fn cmd_admin_init(
             )
         })?;
         if let Ok(parsed) = gear_app::config::parse(&text) {
-            eprintln!(
-                "integration branch: {} (another project integrates into the default branch of this repository; written to {})",
-                parsed.conventions.integration,
-                config.display()
-            );
+            if before.as_ref().map(|before| &before.conventions.integration)
+                != Some(&parsed.conventions.integration)
+            {
+                eprintln!(
+                    "integration branch: {} (another project integrates into the default branch of this repository; written to {})",
+                    parsed.conventions.integration,
+                    config.display()
+                );
+            }
+            if parsed.conventions.remote.is_local()
+                && before.is_some_and(|before| !before.conventions.remote.is_local())
+            {
+                eprintln!(
+                    "local mode: the repository has no git remote, so every hand-off is a local branch (`remote = \"\"` written to {})",
+                    config.display()
+                );
+            }
             ensure_integration_branch(&parsed);
         }
     }
@@ -1610,7 +1634,11 @@ fn config_changes(registered: &str, file: &str) -> Vec<String> {
 /// 2026-11-05: a project that shares a repository gets `<project>/dev` by
 /// default). Registration writes it back to the config file once the store
 /// holds it, so the file and the store agree.
+///
+/// A repository with no git remote at all gets local mode the same way
+/// (`remote = ""`, [`gear_app::admin::with_local_mode`]).
 fn own_integration(text: String) -> GearResult<String> {
+    let text = gear_app::admin::with_local_mode(&text).unwrap_or(text);
     let Some(others) = other_projects()? else {
         return Ok(text);
     };
@@ -1628,7 +1656,12 @@ fn own_integration(text: String) -> GearResult<String> {
 /// captain pushed from a commit the user chose) is left as it is.
 fn ensure_integration_branch(parsed: &gear_app::config::ProjectConfig) {
     let repo = parsed.root_repo();
-    let remote = parsed.conventions.remote.clone();
+    // Local mode: the local integration branch, cut from the local release
+    // branch when it is missing, moved forward only the guarded way.
+    let Some(remote) = parsed.conventions.remote.name().map(str::to_string) else {
+        ensure_local_integration_branch(&repo);
+        return;
+    };
     let run = |args: &[&str]| {
         std::process::Command::new("git")
             .arg("-C")
@@ -1700,6 +1733,50 @@ fn ensure_integration_branch(parsed: &gear_app::config::ProjectConfig) {
     } else {
         eprintln!(
             "warning: {remote}/{} does not exist and could not be created from {remote}/{}; push it before the first merge",
+            repo.integration, repo.release
+        );
+    }
+}
+
+/// [`ensure_integration_branch`] in local mode: the integration branch is a
+/// local branch, created from the release branch when it is missing, and moved
+/// forward to it when it holds nothing of its own — never while a person's
+/// worktree has it checked out.
+fn ensure_local_integration_branch(repo: &gear_app::config::Repo) {
+    let dir = std::path::Path::new(&repo.path);
+    let local = gear_app::origin::Origin::Local;
+    let Some(release) = local.tip(dir, &repo.release) else {
+        return;
+    };
+    let Some(integration) = local.tip(dir, &repo.integration) else {
+        match gear_app::origin::move_branch(dir, &repo.integration, &release) {
+            Ok(()) => eprintln!(
+                "integration branch: created {} from {}",
+                repo.integration, repo.release
+            ),
+            Err(reason) => eprintln!(
+                "warning: {} does not exist and could not be created from {}: {reason}",
+                repo.integration, repo.release
+            ),
+        }
+        return;
+    };
+    let ancestor = |old: &str, new: &str| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["merge-base", "--is-ancestor", old, new])
+            .output()
+            .is_ok_and(|out| out.status.success())
+    };
+    // Only a plain fast-forward: a squashed landing is a reset, and a local
+    // reset is a person's call.
+    if integration != release
+        && ancestor(&integration, &release)
+        && gear_app::origin::move_branch(dir, &repo.integration, &release).is_ok()
+    {
+        eprintln!(
+            "integration branch: {} moved forward to {}",
             repo.integration, repo.release
         );
     }
@@ -2674,7 +2751,21 @@ struct GitOnIntegration {
 }
 
 impl GitOnIntegration {
-    fn contains(&self, repo: &gear_app::config::Repo, remote: &str, sha: &str) -> bool {
+    fn contains(
+        &self,
+        repo: &gear_app::config::Repo,
+        remote: &gear_app::origin::Origin,
+        sha: &str,
+    ) -> bool {
+        // Local mode: the local integration branch, as it is now.
+        let Some(remote) = remote.name() else {
+            return gear_app::base::landed_in(
+                std::path::Path::new(&repo.path),
+                &remote.branch_ref(&repo.integration),
+                sha,
+            )
+            .unwrap_or(false);
+        };
         let integration = {
             let mut fetched = self.fetched.borrow_mut();
             fetched

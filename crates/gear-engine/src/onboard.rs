@@ -423,17 +423,20 @@ fn sync_home_worktree(
         return Ok(());
     }
     let dir = std::path::Path::new(path);
-    let remote = config.conventions.remote.trim();
-    let base = format!("{remote}/{}", worktree.base);
+    let remote = &config.conventions.remote;
+    let base = remote.short(&worktree.base);
     let fail = |store: &mut Store, step: &str, detail: &str| -> Result<(), String> {
         let body = format!(
             "the home worktree {path} could not be put on {base}: {step} failed ({detail}); the lane starts as it is"
         );
         open_worktree_item(store, &seat.project, &seat.name, &body, now)
     };
-    // 1. the fresh integration branch comes from the remote.
-    if let Err(detail) = git(dir, &["fetch", remote]) {
-        return fail(store, &format!("git fetch {remote}"), &detail);
+    // 1. the fresh integration branch comes from the remote (local mode: it
+    //    is here already).
+    if let Some(remote) = remote.name() {
+        if let Err(detail) = git(dir, &["fetch", remote]) {
+            return fail(store, &format!("git fetch {remote}"), &detail);
+        }
     }
     // 2. what the worktree holds is archived, never discarded.
     let dirty = match git(dir, &["status", "--porcelain"]) {
@@ -526,23 +529,32 @@ pub(crate) fn ensure_integration(
     }
     // The fetch the worktree is cut from; a failed fetch leaves the local
     // refs as they are.
-    let _ = git(dir, &["fetch", remote]);
-    let reference = format!("refs/remotes/{remote}/{integration}");
+    if let Some(name) = remote.name() {
+        let _ = git(dir, &["fetch", name]);
+    }
+    let reference = remote.branch_ref(integration);
     if git(dir, &["rev-parse", "--verify", "--quiet", &reference]).is_ok() {
         return Ok(());
     }
-    let release_ref = format!("refs/remotes/{remote}/{release}");
+    let release_ref = remote.branch_ref(release);
     let Ok(sha) = git(dir, &["rev-parse", "--verify", "--quiet", &release_ref]) else {
         // Nothing to cut from: the worktree step names the missing branch.
         return Ok(());
     };
     let sha = sha.trim().to_string();
-    git(
-        dir,
-        &["push", remote, &format!("{sha}:refs/heads/{integration}")],
-    )
-    .map_err(|reason| format!("cut {integration} from {release}: {reason}"))?;
-    git(dir, &["fetch", remote]).map_err(|reason| format!("git fetch {remote}: {reason}"))?;
+    match remote.name() {
+        Some(name) => {
+            git(
+                dir,
+                &["push", name, &format!("{sha}:refs/heads/{integration}")],
+            )
+            .map_err(|reason| format!("cut {integration} from {release}: {reason}"))?;
+            git(dir, &["fetch", name]).map_err(|reason| format!("git fetch {name}: {reason}"))?;
+        }
+        // Local mode: the local branch is created, guarded like every move.
+        None => gear_app::origin::move_branch(dir, integration, &sha)
+            .map_err(|reason| format!("cut {integration} from {release}: {reason}"))?,
+    }
     let body = format!("{integration} was missing; cut from {release} at {sha}");
     store
         .write(|tx| {

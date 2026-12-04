@@ -64,6 +64,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gear_app::config::{ProjectConfig, Repo};
+use gear_app::origin::Origin;
 use gear_herdr::{HerdrAct, Outcome};
 use gear_model::{
     ErrorCode, GearError, GearResult, MsgKind, MsgState, OpKind, OpState, TaskState, Ts,
@@ -932,7 +933,7 @@ pub fn merge_passed(
                         Err(reason) => return Report::Failed(Failed::clear(reason)),
                     };
                     let target = Target {
-                        name: &remote_name,
+                        origin: &remote_name,
                         runner: remote.as_ref(),
                     };
                     match merge_with_retries(
@@ -1242,7 +1243,7 @@ fn launch_train(
             let single = std::sync::atomic::AtomicBool::new(false);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let target = Target {
-                    name: &remote_name,
+                    origin: &remote_name,
                     runner: remote.as_ref(),
                 };
                 run_train(&worktrees, &repo, &members, target, &db_path, &single)
@@ -1357,7 +1358,7 @@ fn launch_batch(
             let single = std::sync::atomic::AtomicBool::new(false);
             let (result, cap, red) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let target = Target {
-                    name: &remote_name,
+                    origin: &remote_name,
                     runner: remote.as_ref(),
                 };
                 run_batch(
@@ -1870,9 +1871,14 @@ pub trait Remote: Send + Sync + std::fmt::Debug {
 /// The remote a merge talks to: the project's `[conventions].remote` and the
 /// runner that touches it (T-107, T-262). The name comes from the config, the
 /// runner from the engine's own config.
+///
+/// In local mode (`remote = ""`) the runner is never asked: a push is the
+/// guarded local move of the branch ([`gear_app::origin::move_branch`]), a
+/// delete the guarded local delete. Both run real git on the one repository,
+/// in production and in the tests alike; neither needs a remote.
 #[derive(Debug, Clone, Copy)]
 struct Target<'a> {
-    name: &'a str,
+    origin: &'a Origin,
     runner: &'a dyn Remote,
 }
 
@@ -1880,17 +1886,32 @@ impl<'a> Target<'a> {
     /// The remote of `config`, touched by `runner`.
     fn of(config: &'a ProjectConfig, runner: &'a dyn Remote) -> Target<'a> {
         Target {
-            name: &config.conventions.remote,
+            origin: &config.conventions.remote,
             runner,
         }
     }
 
     fn push(&self, dir: &Path, dst: &str) -> Result<(), String> {
-        self.runner.push(dir, self.name, dst)
+        match self.origin.name() {
+            Some(name) => self.runner.push(dir, name, dst),
+            None => gear_app::origin::move_branch(dir, dst, "HEAD"),
+        }
     }
 
     fn delete(&self, dir: &Path, branch: &str) -> bool {
-        self.runner.delete(dir, self.name, branch)
+        match self.origin.name() {
+            Some(name) => self.runner.delete(dir, name, branch),
+            None => gear_app::origin::delete_branch(dir, branch).is_ok(),
+        }
+    }
+
+    /// Where the branches are, for a message: `on origin`, or `in the local
+    /// repository`.
+    fn on(&self) -> String {
+        match self.origin.name() {
+            Some(name) => format!("on {name}"),
+            None => "in the local repository".to_string(),
+        }
     }
 }
 
@@ -2206,8 +2227,8 @@ struct BisectJob {
     /// The project's merge message: a member merge commit's subject names the
     /// task the search reports.
     merge_message: String,
-    /// The remote every ref is read from.
-    remote: String,
+    /// The remote every ref is read from (the local branches in local mode).
+    remote: Origin,
     repo: Repo,
 }
 
@@ -2482,13 +2503,15 @@ fn run_bisect(dir: &Path, job: &BisectJob) -> Option<String> {
     };
     let git = |args: &[&str]| git_with_lock(dir, args, Some(&lock));
     let remote = &job.remote;
-    git(&[
-        "fetch",
-        "--prune",
-        remote,
-        &format!("+refs/heads/*:refs/remotes/{remote}/*"),
-    ])
-    .ok()?;
+    if let Some(name) = remote.name() {
+        git(&[
+            "fetch",
+            "--prune",
+            name,
+            &format!("+refs/heads/*:refs/remotes/{name}/*"),
+        ])
+        .ok()?;
+    }
     // The branch as the failed merge saw it: the approved candidate when it
     // still resolves, the branch tip otherwise.
     let tip = git(&[
@@ -2499,7 +2522,7 @@ fn run_bisect(dir: &Path, job: &BisectJob) -> Option<String> {
     .ok()
     .map(|sha| sha.trim().to_string())
     .or_else(|| {
-        git(&["rev-parse", &format!("{remote}/{}", job.branch)])
+        git(&["rev-parse", &remote.short(&job.branch)])
             .ok()
             .map(|sha| sha.trim().to_string())
     })?;
@@ -3982,13 +4005,15 @@ fn prepare_merge(
     let dir = Path::new(&worktree.path);
     let integration = repo.integration.clone();
     // The project's own remote (T-262): every fetch, ref and message of this
-    // merge names it.
-    let remote_name = remote.name;
+    // merge names it. In local mode the refs are the local branches, nothing
+    // is fetched, and the messages name the local repository.
+    let origin = remote.origin;
+    let remote_name = origin.label();
     // What the candidate is merged onto: the remote integration branch, or
     // the commit of the train's stage ahead.
     let base_ref = match base {
         Some(base) => base.to_string(),
-        None => format!("{remote_name}/{integration}"),
+        None => origin.short(&integration),
     };
     let branch = op.payload["branch"]
         .as_str()
@@ -4014,27 +4039,26 @@ fn prepare_merge(
     probe.begin("fetch");
     match base {
         None => {
-            if let Err(reason) = git(
-                dir,
-                &[
-                    "fetch",
-                    "--prune",
-                    remote_name,
-                    &format!("+refs/heads/*:refs/remotes/{remote_name}/*"),
-                ],
-            ) {
-                probe.step("fetch");
-                return Err(Step::Failed(Failed::clear(format!(
-                    "{FETCH}{remote_name}: {reason}"
-                ))));
+            if let Some(name) = origin.name() {
+                if let Err(reason) = git(
+                    dir,
+                    &[
+                        "fetch",
+                        "--prune",
+                        name,
+                        &format!("+refs/heads/*:refs/remotes/{name}/*"),
+                    ],
+                ) {
+                    probe.step("fetch");
+                    return Err(Step::Failed(Failed::clear(format!(
+                        "{FETCH}{name}: {reason}"
+                    ))));
+                }
             }
-            if let Err(reason) = git(
-                dir,
-                &["reset", "--hard", &format!("{remote_name}/{integration}")],
-            ) {
+            if let Err(reason) = git(dir, &["reset", "--hard", &base_ref]) {
                 probe.step("fetch");
                 return Err(Step::Failed(Failed::stuck(format!(
-                    "reset to {remote_name}/{integration}: {reason}"
+                    "reset to {base_ref}: {reason}"
                 ))));
             }
         }
@@ -4102,7 +4126,7 @@ fn prepare_merge(
             "for-each-ref",
             "--format=%(refname:short) %(objectname)",
             &format!("--contains={sha}"),
-            &format!("refs/remotes/{remote_name}/"),
+            &origin.ref_prefix(),
         ],
     ) {
         Ok(pushed) => pushed,
@@ -4177,7 +4201,7 @@ fn prepare_merge(
         .get("remerge")
         .and_then(|remerge| remerge.as_bool())
         .unwrap_or(false);
-    let review_ref = format!("{remote_name}/{review}");
+    let review_ref = origin.short(&review);
     let review_found = git(dir, &["rev-parse", "--verify", &review_ref]);
     let has_review = review_found.is_ok() && !mechanical;
     // T-558: a review leaves no branch of its own on the remote — the reviewer
@@ -4185,7 +4209,7 @@ fn prepare_merge(
     // merges. A task already in review before this change still has the old
     // review branch on the remote: that one merges exactly as before
     // (`has_review`), and the sweep and `close_branches` still delete it.
-    let task_ref = format!("{remote_name}/{branch}");
+    let task_ref = origin.short(&branch);
     let has_task_branch =
         !branch.is_empty() && git(dir, &["rev-parse", "--verify", &task_ref]).is_ok();
     // A restart after the push finds none of them and the candidate on the
@@ -4387,7 +4411,8 @@ fn prepare_merge(
         // gone with the branch: a restart after the push. Nothing to merge,
         // nothing to push.
         return Err(Step::Merged(format!(
-            "{task} was already merged: {sha} is on {remote_name}/{integration}"
+            "{task} was already merged: {sha} is on {}",
+            origin.short(&integration)
         )));
     }
     // 6b. a feature's integration task (M7.3): replay the feature's own
@@ -4437,7 +4462,8 @@ fn prepare_merge(
             if commits.is_empty() && reviews.is_empty() {
                 probe.step("merge");
                 return Err(Step::Merged(format!(
-                    "{task} was already merged: its work is on {remote_name}/{integration}"
+                    "{task} was already merged: its work is on {}",
+                    origin.short(&integration)
                 )));
             }
             let mut clean = true;
@@ -4527,7 +4553,7 @@ fn prepare_merge(
                 let _ = git(dir, &["merge", "--abort"]);
                 let _ = git(
                     dir,
-                    &["reset", "--hard", &format!("{remote_name}/{integration}")],
+                    &["reset", "--hard", &origin.short(&integration)],
                 );
                 probe.step("merge");
                 return Err(Step::Failed(Failed::stuck(format!(
@@ -4541,7 +4567,8 @@ fn prepare_merge(
         if head_before.is_some() && git(dir, &["rev-parse", "HEAD"]).ok() == head_before {
             probe.step("merge");
             return Err(Step::Merged(format!(
-                "{task} was already merged: its work is on {remote_name}/{integration}"
+                "{task} was already merged: its work is on {}",
+                origin.short(&integration)
             )));
         }
     }
@@ -4551,7 +4578,7 @@ fn prepare_merge(
     if git(dir, &["grep", "-n", "-e", "^<<<<<<<", "-e", "^>>>>>>>"]).is_ok() {
         let _ = git(
             dir,
-            &["reset", "--hard", &format!("{remote_name}/{integration}")],
+            &["reset", "--hard", &remote.origin.short(&integration)],
         );
         probe.step("merge");
         return Err(Step::Failed(Failed::stuck(
@@ -4662,7 +4689,6 @@ fn run_gate(
     let git = |dir: &Path, args: &[&str]| git_with_lock(dir, args, Some(lock));
     let dir = Path::new(&worktree.path);
     let integration = repo.integration.clone();
-    let remote_name = remote.name;
     // 8. the gate, before anything is pushed: the gate of the repo the work
     //    is in (T-53).
     probe.begin("gate");
@@ -4738,7 +4764,7 @@ fn run_gate(
         let failures = failure_lines(&combined, 20);
         let _ = git(
             dir,
-            &["reset", "--hard", &format!("{remote_name}/{integration}")],
+            &["reset", "--hard", &remote.origin.short(&integration)],
         );
         // T-598: the tip the failed merge was built on. A feature's
         // integration task bisects its members onto exactly this commit, so
@@ -4792,7 +4818,7 @@ fn land_merge(
     let git = |dir: &Path, args: &[&str]| git_with_lock(dir, args, Some(lock));
     let dir = Path::new(&worktree.path);
     let integration = repo.integration.clone();
-    let remote_name = remote.name;
+    let remote_name = remote.on();
     let Prepared {
         sha,
         review_ref,
@@ -4822,6 +4848,13 @@ fn land_merge(
         {
             return Step::Failed(Failed::clear(format!("{RACE}{reason}")));
         }
+        // Local mode: the integration branch is checked out in a person's
+        // worktree, and GEAR never changes it. That stands until the person
+        // acts, so it is no retry: the captain gets the reason, which names
+        // the worktree and the command.
+        if reason.contains(gear_app::origin::CHECKED_OUT) {
+            return Step::Failed(Failed::stuck(format!("push failed: {reason}")));
+        }
         // Any other push failure can clear too: the network, the remote, a
         // hook that rejects the push once (F1 of the T-61 review).
         return Step::Failed(Failed::clear(format!("push failed: {reason}")));
@@ -4833,7 +4866,7 @@ fn land_merge(
         repo,
         remote,
         &integration,
-        remote_name,
+        &remote_name,
         prepared,
         None,
         |dir, args| git(dir, args),
@@ -4878,17 +4911,17 @@ fn closed_and_line(
         line.push_str("\nno gate: reports only");
     }
     if !closed.is_empty() {
-        line.push_str(&format!("\nclosed on {remote_name}: {}", closed.join(", ")));
+        line.push_str(&format!("\nclosed {remote_name}: {}", closed.join(", ")));
     }
     if !moved.is_empty() {
         line.push_str(&format!(
-            "\nclosed on {remote_name} (their commits after the approved candidate were not merged): {}",
+            "\nclosed {remote_name} (their commits after the approved candidate were not merged): {}",
             moved.join(", ")
         ));
     }
     if !left.is_empty() {
         line.push_str(&format!(
-            "\nleft on {remote_name} (they still hold the approved commit): {}",
+            "\nleft {remote_name} (they still hold the approved commit): {}",
             left.join(", ")
         ));
     }
@@ -5150,8 +5183,8 @@ fn run_batch(
     };
     let git = |dir: &Path, args: &[&str]| git_with_lock(dir, args, Some(&lock));
     let integration = repo.integration.clone();
-    let remote_name = remote.name;
-    let first_base = format!("{remote_name}/{integration}");
+    let remote_name = remote.on();
+    let first_base = remote.origin.short(&integration);
     let mut reports: Vec<Option<Report>> = vec![None; ops.len()];
     // The merges that built, in order: the op's index, its prepared merge, the
     // paths its commits added, and its probe. The next task names the culprit
@@ -5418,7 +5451,7 @@ fn run_batch(
             repo,
             remote,
             &integration,
-            remote_name,
+            &remote_name,
             &prepared,
             Some(&head),
             |dir, args| git(dir, args),
@@ -5600,7 +5633,7 @@ fn pr_head(
     // is reused, and nothing is pushed (a push would not be a fast-forward).
     // A head that is anything else is refused: the branch moved on, and the
     // engine never forces a push.
-    let branch_ref = format!("{}/{branch}", remote.name, branch = pr.branch);
+    let branch_ref = remote.origin.short(&pr.branch);
     if let Some(pushed) = git(dir, &["rev-parse", "--verify", &branch_ref]).ok() {
         let pushed = pushed.trim().to_string();
         if pushed != head && is_own_head(dir, &pushed, &head) {
@@ -5738,11 +5771,10 @@ fn close_branches(
         closed.push(review.to_string());
     }
     // The branches whose tip is the candidate: the work the review approved.
+    let short_prefix = remote.origin.short("");
     for name in &pushed.tips {
-        let name = name
-            .trim()
-            .trim_start_matches(&format!("{}/", remote.name))
-            .to_string();
+        let name = name.trim();
+        let name = name.strip_prefix(&short_prefix).unwrap_or(name).to_string();
         if name.is_empty() || name == "HEAD" {
             continue;
         }
@@ -5754,8 +5786,13 @@ fn close_branches(
             continue;
         }
         if name != task_branch && !is_task_branch(&name, task_branch) {
-            // Not this task's branch: it stays, and the captain is told.
-            left.push(name);
+            // Not this task's branch: it stays, and the captain is told. In
+            // local mode every seat's own branch is a local branch too (a
+            // direction check is cut at the candidate): those are the seats'
+            // workspaces, not news.
+            if !remote.origin.is_local() {
+                left.push(name);
+            }
             continue;
         }
         if delete_remote(dir, &name, remote) || !branch_on_remote(dir, remote, &name) {
@@ -5777,7 +5814,7 @@ fn close_branches(
     // task leaves no branch behind — and names its commits past the candidate
     // to the captain (the commit is kept by the remote's history until it is
     // pruned, and the lane's own branch has it).
-    let task_ref = format!("{}/{task_branch}", remote.name);
+    let task_ref = remote.origin.short(task_branch);
     if !keep_branch
         && !closed.iter().any(|name| name == task_branch)
         && !left.iter().any(|name| name == task_branch)
@@ -5913,13 +5950,14 @@ fn delete_remote(dir: &Path, branch: &str, remote: Target<'_>) -> bool {
 }
 
 /// Whether the remote still has `branch` (T-540): asked before a failed delete
-/// is reported as a branch left on the remote.
+/// is reported as a branch left on the remote. In local mode: whether the
+/// local branch is still there (a branch checked out in a seat's worktree
+/// stays, and the sweep deletes it once it is free).
 fn branch_on_remote(dir: &Path, remote: Target<'_>, branch: &str) -> bool {
-    git(
-        dir,
-        &["ls-remote", "--exit-code", "--heads", remote.name, branch],
-    )
-    .is_ok()
+    let Some(name) = remote.origin.name() else {
+        return remote.origin.tip(dir, branch).is_some();
+    };
+    git(dir, &["ls-remote", "--exit-code", "--heads", name, branch]).is_ok()
 }
 
 /// The gate of the project: its build and test command, in `dir`.
@@ -6374,7 +6412,19 @@ fn sweep_branches(
         if !dir.is_dir() {
             continue;
         }
-        let Ok(heads) = git(dir, &["ls-remote", "--heads", remote.name]) else {
+        // Local mode: the local branches, in the same `<sha>\t<ref>` lines.
+        let heads = match remote.origin.name() {
+            Some(name) => git(dir, &["ls-remote", "--heads", name]),
+            None => git(
+                dir,
+                &[
+                    "for-each-ref",
+                    "--format=%(objectname)%09%(refname)",
+                    "refs/heads/",
+                ],
+            ),
+        };
+        let Ok(heads) = heads else {
             continue;
         };
         let found = task_branches(store, project, config, &tasks, &repo, &heads)?;
@@ -6382,11 +6432,14 @@ fn sweep_branches(
         // told apart from the ones that still hold work: fetched (a merged
         // branch's commits are in its history, so the ancestry test finds
         // them). An unreadable integration leaves the done branches listed.
-        let integration = git(dir, &["fetch", "--quiet", remote.name, &repo.integration])
-            .ok()
-            .and_then(|_| git(dir, &["rev-parse", "FETCH_HEAD"]).ok())
-            .map(|sha| sha.trim().to_string())
-            .filter(|sha| !sha.is_empty());
+        let integration = match remote.origin.name() {
+            Some(name) => git(dir, &["fetch", "--quiet", name, &repo.integration])
+                .ok()
+                .and_then(|_| git(dir, &["rev-parse", "FETCH_HEAD"]).ok()),
+            None => remote.origin.tip(dir, &repo.integration),
+        }
+        .map(|sha| sha.trim().to_string())
+        .filter(|sha| !sha.is_empty());
         sweep_in(
             store,
             project,
@@ -6513,7 +6566,15 @@ fn task_branches(
 /// The command that lists the task branches on the remote (T-633): the
 /// task-branch template up to its first `{` is the prefix, or the whole remote
 /// list when the template starts with a placeholder.
-fn branch_list_command(template: &str, remote: &str) -> String {
+fn branch_list_command(template: &str, remote: &Origin) -> String {
+    // Local mode: the local branches.
+    let Some(remote) = remote.name() else {
+        return match template.split_once('{') {
+            Some(("", _)) => "git branch".to_string(),
+            Some((prefix, _)) => format!("git branch --list '{prefix}*'"),
+            None => format!("git branch --list '{template}*'"),
+        };
+    };
     match template.split_once('{') {
         Some(("", _)) => "git branch -r".to_string(),
         Some((prefix, _)) => format!("git branch -r --list '{remote}/{prefix}*'"),
@@ -6708,12 +6769,13 @@ fn sweep_in(
     }
     // T-633: every section lists at most ten lines, then the command that
     // shows the rest; the header keeps the full count.
-    let branch_list = branch_list_command(&config.conventions.task_branch, remote.name);
+    let branch_list = branch_list_command(&config.conventions.task_branch, remote.origin);
     let mut body = String::new();
     if !crowded.is_empty() {
         body.push_str(&format!(
-            "{} task branches of the open voyage(s) are on the remote, over the limit of {cap} ({} lanes × `[conventions] branch_max_per_lane` {}): work is piling up unmerged and branches rot. Clean up: get the oldest reviewed and merged, finish the reworks, cancel what will not land. Oldest first:\n",
+            "{} task branches of the open voyage(s) are {}, over the limit of {cap} ({} lanes × `[conventions] branch_max_per_lane` {}): work is piling up unmerged and branches rot. Clean up: get the oldest reviewed and merged, finish the reworks, cancel what will not land. Oldest first:\n",
             crowded.len(),
+            if remote.origin.is_local() { "open" } else { "on the remote" },
             config.lanes.len().max(1),
             config.conventions.branch_max_per_lane.max(1)
         ));
@@ -6735,11 +6797,14 @@ fn sweep_in(
         push_section(&mut body, &left, &branch_list);
     }
     if !deleted.is_empty() {
+        let restore = match remote.origin.name() {
+            Some(name) => format!("git push {name} <commit>:refs/heads/<branch>"),
+            None => "git branch <branch> <commit>".to_string(),
+        };
         body.push_str(&format!(
-            "{} branch(es) of cancelled or done tasks deleted on {} (restore one with `git push {} <commit>:refs/heads/<branch>`):\n",
+            "{} branch(es) of cancelled or done tasks deleted {} (restore one with `{restore}`):\n",
             deleted.len(),
-            remote.name,
-            remote.name
+            remote.on(),
         ));
         push_section(&mut body, &deleted, &branch_list);
     }
@@ -7020,7 +7085,7 @@ fn on_a_stable_branch(config: &ProjectConfig, repo: &Repo, candidate: &str) -> b
     [&repo.integration, &repo.release]
         .into_iter()
         .any(|branch| {
-            let reference = format!("refs/remotes/{}/{branch}", config.conventions.remote);
+            let reference = config.conventions.remote.branch_ref(branch);
             gear_app::base::landed_in(dir, &reference, candidate).unwrap_or(false)
         })
 }
@@ -7091,16 +7156,10 @@ fn land_carried(store: &mut Store, project: &str, config: &ProjectConfig) -> Gea
             None => config.root_repo(),
         };
         let dir = Path::new(&repo.path);
-        let reference = format!("{}/{}", config.conventions.remote, repo.integration);
-        let _ = git(
-            dir,
-            &[
-                "fetch",
-                "--quiet",
-                &config.conventions.remote,
-                &repo.integration,
-            ],
-        );
+        let reference = config.conventions.remote.short(&repo.integration);
+        if let Some(remote) = config.conventions.remote.name() {
+            let _ = git(dir, &["fetch", "--quiet", remote, &repo.integration]);
+        }
         if !gear_app::base::landed_in(dir, &reference, &candidate).unwrap_or(false) {
             continue;
         }
@@ -7885,10 +7944,7 @@ fn tell_captain_lost(
             // their work landed: the attempt is marked merged as well, so
             // every view reads it as landed.
             if !merged {
-                let reference = format!(
-                    "refs/remotes/{}/{}",
-                    config.conventions.remote, repo.integration
-                );
+                let reference = config.conventions.remote.branch_ref(&repo.integration);
                 if gear_app::base::landed_in(Path::new(&repo.path), &reference, &candidate)
                     .unwrap_or(false)
                 {
@@ -7926,10 +7982,7 @@ fn tell_captain_lost(
         // The candidate's own repo answers, from its remote-tracking ref: no
         // fetch on the tick's path. A ref that lags can only answer "not
         // merged", and the remerge the item names settles that (it fetches).
-        let reference = format!(
-            "refs/remotes/{}/{}",
-            config.conventions.remote, repo.integration
-        );
+        let reference = config.conventions.remote.branch_ref(&repo.integration);
         if gear_app::base::landed_in(Path::new(&repo.path), &reference, &candidate).unwrap_or(false)
         {
             store.write(|tx| {

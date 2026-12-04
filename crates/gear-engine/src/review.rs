@@ -15,6 +15,7 @@
 //! The lane is never blocked: the reviewer is a seat of its own.
 
 use gear_app::config::{ModelEntry, ProjectConfig, Repo};
+use gear_app::origin::Origin;
 use gear_herdr::{HerdrAct, Outcome, Profile};
 use gear_model::state::require_transition;
 use gear_model::{
@@ -911,7 +912,7 @@ fn rework_section(
     task: &str,
     attempt: i64,
     candidate: &str,
-    remote: &str,
+    remote: &Origin,
 ) -> GearResult<String> {
     if attempt < 2 {
         return Ok(String::new());
@@ -934,9 +935,10 @@ fn rework_section(
     // T-480: the rework's review is the continuation of the review of attempt
     // n-1. The delta between the two candidates is the change to judge first;
     // the whole change is still named below.
+    let fetch = fetch_and(remote);
     let delta = match previous {
         Some(previous) => format!(
-            "The change to judge first: `git fetch {remote} && git diff {previous}..{candidate}` (two dots: what attempt {attempt} changed since attempt {})\n",
+            "The change to judge first: `{fetch}git diff {previous}..{candidate}` (two dots: what attempt {attempt} changed since attempt {})\n",
             attempt - 1
         ),
         None => String::new(),
@@ -1019,7 +1021,7 @@ fn job_packet(
          reading: `pwd` must be the worktree, `git rev-parse --abbrev-ref HEAD` must be the \
          branch, and `git rev-parse HEAD` must be the candidate.\n\
          Run `gear` first (it records that you got this). Read the contract below and the diff \
-         from {remote}/{integration}. Answer one question: is this work going the way the \
+         from {base}. Answer one question: is this work going the way the \
          contract asks (right files, right approach, contract read correctly)? Do not judge what \
          is not built yet; no line-level remarks; no build, no tests; at most 10 minutes. Hand in \
          only this command: gear send --kind result --task {task} --attempt {attempt} --direction \
@@ -1033,8 +1035,7 @@ fn job_packet(
         candidate = task.candidate,
         branch = branch,
         worktree = worktree,
-        remote = config.conventions.remote,
-        integration = repo.integration,
+        base = config.conventions.remote.short(&repo.integration),
         rework = rework,
         version = version,
         goal = goal,
@@ -1087,7 +1088,7 @@ fn stage_packet(
          worktree, `git rev-parse --abbrev-ref HEAD` must be the branch, and `git rev-parse \
          HEAD` must be the candidate.\n\
          Run `gear` first (it records that you got this). No build, no tests; at most 10 \
-         minutes. Read the diff from {remote}/{integration}. Hand in only this command: gear \
+         minutes. Read the diff from {base}. Hand in only this command: gear \
          send --kind result --task {task} --attempt {attempt} --direction \"<what you found; \
          write `ok` first when nothing is misread>.\" The result is recorded on the member as \
          a direction result and is never a verdict.",
@@ -1098,8 +1099,7 @@ fn stage_packet(
         candidate = task.candidate,
         branch = branch,
         worktree = worktree,
-        remote = config.conventions.remote,
-        integration = repo.integration,
+        base = config.conventions.remote.short(&repo.integration),
     ))
 }
 
@@ -1275,11 +1275,11 @@ fn finish_direction_results(
             let _ = review_git(git, &worktree, &["checkout", "--detach"]);
             let _ = review_git(git, &worktree, &["branch", "-D", &branch]);
         }
-        cfg.remote.delete(
-            std::path::Path::new(&repo_path),
-            &config.conventions.remote,
-            &branch,
-        );
+        // Local mode: the local branch went with `branch -D` above.
+        if let Some(remote) = config.conventions.remote.name() {
+            cfg.remote
+                .delete(std::path::Path::new(&repo_path), remote, &branch);
+        }
     }
     Ok(())
 }
@@ -1372,7 +1372,7 @@ fn start_direction_checks(
                 &repo.path,
                 &[
                     "merge-base",
-                    &format!("{remote}/{}", repo.integration),
+                    &remote.short(&repo.integration),
                     &sha,
                 ],
             ) else {
@@ -2566,7 +2566,7 @@ pub(crate) fn repo_tips<'a>(
     tips: &'a mut RepoTips,
     cfg: &EngineCfg,
     repo: &str,
-    remote: &str,
+    remote: &gear_app::origin::Origin,
 ) -> &'a std::collections::HashMap<String, (String, Ts)> {
     tips.entry(repo.to_string())
         .or_insert_with(|| branch_tips(cfg, repo, remote))
@@ -2574,26 +2574,27 @@ pub(crate) fn repo_tips<'a>(
 
 /// The tip of every remote branch of `repo`, in one `git for-each-ref` per
 /// repository and tick (T-386): the sha and the commit time of
-/// `refs/remotes/<remote>/<branch>`, keyed by `<branch>`. It replaces the
-/// `rev-parse` per started attempt and the `git log -1` per lane.
+/// `refs/remotes/<remote>/<branch>` (`refs/heads/<branch>` in local mode),
+/// keyed by `<branch>`. It replaces the `rev-parse` per started attempt and
+/// the `git log -1` per lane.
 ///
 /// A read that fails is an empty map: a caller keeps its behaviour on a branch
 /// it cannot read.
 pub(crate) fn branch_tips(
     cfg: &EngineCfg,
     repo: &str,
-    remote: &str,
+    remote: &gear_app::origin::Origin,
 ) -> std::collections::HashMap<String, (String, Ts)> {
     let mut tips = std::collections::HashMap::new();
-    let format = "--format=%(refname:short) %(objectname) %(committerdate:unix)";
+    let format = "--format=%(refname) %(objectname) %(committerdate:unix)";
+    let prefix = remote.ref_prefix();
     let Ok(listing) = review_git(
         cfg.review_git.as_ref(),
         repo,
-        &["for-each-ref", format, &format!("refs/remotes/{remote}/")],
+        &["for-each-ref", format, &prefix],
     ) else {
         return tips;
     };
-    let prefix = format!("{remote}/");
     for line in listing.lines() {
         let mut fields = line.split_whitespace();
         let (Some(name), Some(sha), Some(at)) = (fields.next(), fields.next(), fields.next())
@@ -2601,8 +2602,8 @@ pub(crate) fn branch_tips(
             continue;
         };
         let Ok(at) = at.parse::<Ts>() else { continue };
-        // `refname:short` names a remote branch as `<remote>/<branch>`; the
-        // callers name the branch alone.
+        // The full ref names the branch after the prefix; the callers name
+        // the branch alone.
         let Some(branch) = name.strip_prefix(prefix.as_str()) else {
             continue;
         };
@@ -2671,7 +2672,7 @@ fn prepare_review_tree(
     project: &str,
     repo: &str,
     path: &str,
-    remote: &str,
+    remote: &Origin,
     branch: &str,
     task: &ReviewTask,
     direction: bool,
@@ -2752,7 +2753,10 @@ fn prepare_review_tree(
         stash_review_tree(git, store, project, holder, &task.task, task.attempt, now)?;
         review_git(git, holder, &["checkout", "--detach"]).map_err(git_error)?;
     }
-    review_git(git, path, &["fetch", remote]).map_err(git_error)?;
+    // Local mode: the candidate is a commit of this repository already.
+    if let Some(remote) = remote.name() {
+        review_git(git, path, &["fetch", remote]).map_err(git_error)?;
+    }
     review_git(
         git,
         path,
@@ -2776,7 +2780,7 @@ fn prepare_seat_tree(
     seat: &SeatRow,
     repo: &str,
     path: &str,
-    remote: &str,
+    remote: &Origin,
     branch: &str,
     task: &ReviewTask,
     direction: bool,
@@ -5109,7 +5113,7 @@ fn review_packet(
     done: &str,
     bar: &str,
     candidate: &str,
-    remote: &str,
+    remote: &Origin,
     integration: &str,
     audit: bool,
     branch: &str,
@@ -5120,6 +5124,26 @@ fn review_packet(
     rework: &str,
     feature: &str,
 ) -> String {
+    // Where the review commit goes. In local mode (no remote) it stays on the
+    // review's own branch, a local branch the merge takes with the candidate:
+    // the task branch is checked out in the lane's worktree, and nothing is
+    // pushed.
+    let write = match remote.name() {
+        Some(remote) => format!(
+            "Write the review in your worktree at the path your project uses for reviews, commit it \
+             on `{branch}` with the message `{commit}` (replace `{{what}}` with what the commit does) \
+             and push it with exactly `git push {remote} HEAD:refs/heads/{task_branch}` (the review \
+             commit goes onto the task branch, which is what merges; GEAR refuses the verdict until \
+             `{remote}/{task_branch}` holds your commit). If that push is refused because the lane \
+             pushed meanwhile, `git pull --no-rebase {remote} {task_branch}` (a merge, never a \
+             rebase), then push again."
+        ),
+        None => format!(
+            "Write the review in your worktree at the path your project uses for reviews and commit it \
+             on `{branch}` with the message `{commit}` (replace `{{what}}` with what the commit does). \
+             There is no remote: nothing is pushed, and the merge takes `{branch}` with the candidate."
+        ),
+    };
     // T-505: the change-review instruction, or — for a voyage audit — what the
     // audit checks instead: there is no diff, and every gap it finds is a
     // finding.
@@ -5132,8 +5156,10 @@ fn review_packet(
         )
     } else {
         format!(
-            "Diff to review: `git fetch {remote} && git diff {remote}/{integration}...{candidate}` \
-             (three dots: the change since the merge base)"
+            "Diff to review: `{fetch}git diff {base}...{candidate}` \
+             (three dots: the change since the merge base)",
+            fetch = fetch_and(remote),
+            base = remote.short(integration),
         )
     };
     // T-282: the task's contract moved past the one this hand-in was made
@@ -5162,13 +5188,7 @@ fn review_packet(
          Rules: `gear --skill review` — the mechanical acceptance you run yourself, \
          the findings with their severity, the review template and the verdict rule.\n\
          \n\
-         Write the review in your worktree at the path your project uses for reviews, commit it \
-         on `{branch}` with the message `{commit}` (replace `{{what}}` with what the commit does) \
-         and push it with exactly `git push {remote} HEAD:refs/heads/{task_branch}` (the review \
-         commit goes onto the task branch, which is what merges; GEAR refuses the verdict until \
-         `{remote}/{task_branch}` holds your commit). If that push is refused because the lane \
-         pushed meanwhile, `git pull --no-rebase {remote} {task_branch}` (a merge, never a \
-         rebase), then push again.\n\
+         {write}\n\
          \n\
          Every finding is either blocking or logged: a blocking finding names the part of the \
          done-sentence or the bar it breaks. Fail only for a failed mechanical fact, a P0, or a \
@@ -5186,6 +5206,15 @@ fn review_packet(
          A `fail` becomes the writer's rework: write every finding so the writer can act on it \
          without asking."
     )
+}
+
+/// The fetch a diff command starts with: `git fetch <remote> && `, nothing in
+/// local mode (every commit is in the one repository).
+fn fetch_and(remote: &Origin) -> String {
+    match remote.name() {
+        Some(remote) => format!("git fetch {remote} && "),
+        None => String::new(),
+    }
 }
 
 /// The key that remembers that the captain was told that the review of a

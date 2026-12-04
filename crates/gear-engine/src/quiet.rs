@@ -82,7 +82,8 @@ fn last_push(
     let branch =
         gear_app::base::task_branch_of(tx, &conventions, &seat.project, &seat.name, &attempt.task)?;
     // The project's own remote (T-262): the push clock reads the ref its
-    // `[conventions].remote` names.
+    // `[conventions].remote` names; in local mode the local task branch, so
+    // the clock is the lane's last commit.
     let remote = &conventions.remote;
     let start = tx
         .attempt_times(&seat.project, &attempt.task, attempt.n)?
@@ -127,8 +128,15 @@ fn notify(
     reply: i64,
     now: Ts,
 ) -> GearResult<()> {
+    // Local mode: the clock reads the local task branch, so it is a commit
+    // the lane has not made, and there is nothing to push.
+    let (event, then) = if local_mode(tx, seat) {
+        ("commit", "Then commit what builds.")
+    } else {
+        ("push", "Then commit and push what builds.")
+    };
     let body = format!(
-        "No push to {branch} for {minutes} min. Within {reply} min, tell the captain why: gear send --kind question --task {task} --attempt {n} \"no push for {minutes} min: <the reason: the task is complex because ..., or the packet is unclear: ..., or ...>\". Then commit and push what builds.",
+        "No {event} to {branch} for {minutes} min. Within {reply} min, tell the captain why: gear send --kind question --task {task} --attempt {n} \"no {event} for {minutes} min: <the reason: the task is complex because ..., or the packet is unclear: ..., or ...>\". {then}",
         task = attempt.task,
         n = attempt.n,
     );
@@ -153,6 +161,14 @@ fn notify(
     tx.set_meta(&ask_key(&seat.id), &now.to_string())
 }
 
+/// Whether the seat's project runs in local mode (no remote): its lanes commit
+/// and push nothing.
+fn local_mode(tx: &Tx<'_>, seat: &SeatRow) -> bool {
+    crate::dispatch::conventions(tx, &seat.project)
+        .remote
+        .is_local()
+}
+
 /// Tell the captain that a lane neither pushed nor explained why in time.
 fn alarm(
     tx: &Tx<'_>,
@@ -166,8 +182,9 @@ fn alarm(
     let Some(captain) = tx.captain_of(&seat.project)? else {
         return Ok(());
     };
+    let event = if local_mode(tx, seat) { "commit" } else { "push" };
     let body = format!(
-        "lane {}: task {}: no push to {branch} for {minutes} min, and no word to the captain within {reply} min of being asked why. This lane is in trouble: look at its pane and act (answer its question, cut the task, or restart it).",
+        "lane {}: task {}: no {event} to {branch} for {minutes} min, and no word to the captain within {reply} min of being asked why. This lane is in trouble: look at its pane and act (answer its question, cut the task, or restart it).",
         seat.name, attempt.task
     );
     tx.insert_message(&NewMessage {
@@ -235,7 +252,12 @@ fn think_notify(
     minutes: i64,
     now: Ts,
 ) -> GearResult<()> {
-    let body = format!("Your worktree has not changed for {minutes} min while you work on {}. If a design question holds you, send gear send --kind question now with your default and go on with that default; otherwise write the code and push.", attempt.task);
+    let then = if local_mode(tx, seat) {
+        "write the code and commit"
+    } else {
+        "write the code and push"
+    };
+    let body = format!("Your worktree has not changed for {minutes} min while you work on {}. If a design question holds you, send gear send --kind question now with your default and go on with that default; otherwise {then}.", attempt.task);
     tx.insert_message(&NewMessage {
         project: seat.project.clone(),
         thread: format!("think-lane:{}", seat.id),

@@ -594,8 +594,9 @@ pub struct Conventions {
     pub seat_branch: String,
     /// The git remote a hand-in is checked against (T-257): the branch is
     /// fetched from it and `<remote>/<branch>` is the ref the check reads.
-    /// Default `origin`.
-    pub remote: String,
+    /// Default `origin`. `""` is local mode ([`crate::origin::Origin`]): no
+    /// remote, every hand-off is a local branch of the one repository.
+    pub remote: crate::origin::Origin,
     /// The folder a voyage keeps its plan, reports and reviews in (T-257), a
     /// template with `{project}` and `{milestone}` filled in. Default
     /// `gear/voyages/{milestone}` (one folder per voyage).
@@ -651,7 +652,7 @@ impl Default for Conventions {
             review_branch: gear_model::branch::REVIEW_BRANCH.to_string(),
             direction_branch: gear_model::branch::DIRECTION_BRANCH.to_string(),
             seat_branch: gear_model::branch::SEAT_BRANCH.to_string(),
-            remote: gear_model::layout::REMOTE.to_string(),
+            remote: crate::origin::Origin::default(),
             voyage_dir: gear_model::layout::VOYAGE_DIR.to_string(),
             merge_message: gear_model::commit::MERGE_MESSAGE.to_string(),
             merge_method: MergeMethod::Squash,
@@ -1520,7 +1521,8 @@ pub fn profile_table(
 /// - a lane's `repo` names one of the `[[repos]]` entries;
 /// - `conventions.integration` and `release` non-empty and different; `staging`
 ///   if non-empty differs from both;
-/// - `conventions.remote` non-empty and without whitespace, and
+/// - `conventions.remote` without whitespace (`""` is local mode, which no
+///   `[github]` section may go with: a pull request needs a remote), and
 ///   `conventions.voyage_dir` names `{milestone}` (T-257);
 /// - a seat branch that git cannot hold together with a task or review branch
 ///   (T-372): a ref and a directory of one name cannot both exist, so the
@@ -2050,14 +2052,16 @@ pub fn validate(cfg: &ProjectConfig) -> Vec<ConfigIssue> {
 
     // ---- the remote and the voyage folder (T-257): a remote with a blank
     // or a space in it is no remote git can fetch from, and a voyage folder
-    // without `{milestone}` keeps every voyage in one place.
-    let remote = conventions.remote.trim();
-    if remote.is_empty() || remote.chars().any(char::is_whitespace) {
-        issues.push(issue(
-            "conventions.remote",
-            "the remote must be one git remote name, without spaces (e.g. origin, upstream)"
-                .to_string(),
-        ));
+    // without `{milestone}` keeps every voyage in one place. `""` is local
+    // mode (no remote at all), never a blank name.
+    if let Some(remote) = conventions.remote.name() {
+        if remote.trim().is_empty() || remote.chars().any(char::is_whitespace) {
+            issues.push(issue(
+                "conventions.remote",
+                "the remote must be one git remote name, without spaces (e.g. origin, upstream), or \"\" for local mode (no remote)"
+                    .to_string(),
+            ));
+        }
     }
     if !conventions.voyage_dir.contains("{milestone}") {
         issues.push(issue(
@@ -2400,6 +2404,24 @@ pub fn validate(cfg: &ProjectConfig) -> Vec<ConfigIssue> {
     for (index, repo) in cfg.repos.iter().enumerate() {
         if let Some(github) = &repo.github {
             github_issues(github, &format!("repos[{index}].github"), &mut issues);
+        }
+    }
+    // Local mode has no remote, and the GitHub mode reads and writes through
+    // one: the two cannot go together.
+    if cfg.conventions.remote.is_local() {
+        let sections = std::iter::once(("github".to_string(), cfg.github.is_some())).chain(
+            cfg.repos
+                .iter()
+                .enumerate()
+                .map(|(index, repo)| (format!("repos[{index}].github"), repo.github.is_some())),
+        );
+        for (field, present) in sections {
+            if present {
+                issues.push(issue(
+                    &field,
+                    "a [github] section needs a git remote, and `[conventions] remote = \"\"` is local mode (no remote): name the remote, or remove the section".to_string(),
+                ));
+            }
         }
     }
 

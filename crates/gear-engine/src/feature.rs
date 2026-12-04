@@ -209,17 +209,20 @@ fn hand_in(
     let remote = config.conventions.remote.clone();
     // The fetch names every branch of the remote, as a merge's fetch does: the
     // integration branch's tip and the feature branch's are both judged here.
-    let fetch = [
-        "fetch",
-        "--prune",
-        &remote,
-        &format!("+refs/heads/*:refs/remotes/{remote}/*"),
-    ];
-    if let Err(error) = review_git(cfg.review_git.as_ref(), &repo.path, &fetch) {
-        return Err(GearError::new(
-            ErrorCode::BadFormat,
-            format!("fetch {remote} in {}: {error}", repo.path),
-        ));
+    // Local mode: every branch is here already, nothing to fetch.
+    if let Some(name) = remote.name() {
+        let fetch = [
+            "fetch",
+            "--prune",
+            name,
+            &format!("+refs/heads/*:refs/remotes/{name}/*"),
+        ];
+        if let Err(error) = review_git(cfg.review_git.as_ref(), &repo.path, &fetch) {
+            return Err(GearError::new(
+                ErrorCode::BadFormat,
+                format!("fetch {name} in {}: {error}", repo.path),
+            ));
+        }
     }
     let (candidate, integration_tip) = {
         let tips = repo_tips(tips, cfg, &repo.path, &remote);
@@ -231,8 +234,9 @@ fn hand_in(
         return Err(GearError::new(
             ErrorCode::BadFormat,
             format!(
-                "{remote}/{} cannot be read in {}, so the feature task has no candidate",
-                job.branch, repo.path
+                "{} cannot be read in {}, so the feature task has no candidate",
+                remote.short(&job.branch),
+                repo.path
             ),
         ));
     };
@@ -240,8 +244,9 @@ fn hand_in(
         return Err(GearError::new(
             ErrorCode::BadFormat,
             format!(
-                "{remote}/{} cannot be read in {}, so the feature branch cannot be refreshed",
-                repo.integration, repo.path
+                "{} cannot be read in {}, so the feature branch cannot be refreshed",
+                remote.short(&repo.integration),
+                repo.path
             ),
         ));
     };
@@ -375,7 +380,7 @@ struct RefreshJob<'a> {
     feature_tip: &'a str,
     /// The integration branch's tip as the fetch read it.
     integration_tip: &'a str,
-    remote: &'a str,
+    remote: &'a gear_app::origin::Origin,
 }
 
 /// The feature a carrier task integrates (T-597): the plan records the carrier
@@ -431,8 +436,8 @@ fn refresh(
 ) -> GearResult<Refresh> {
     let repo = job.repo;
     let dir = std::path::Path::new(&repo.path);
-    let integration_ref = format!("{}/{}", job.remote, repo.integration);
-    let feature_ref = format!("{}/{}", job.remote, job.branch);
+    let integration_ref = job.remote.short(&repo.integration);
+    let feature_ref = job.remote.short(job.branch);
     // The feature branch already holds the integration branch: nothing to
     // merge, and the hand-in is today's.
     if is_ancestor(dir, &integration_ref, &feature_ref) {
@@ -510,22 +515,31 @@ fn refresh(
     // The feature branch is pushed as the merge left it. A push the remote
     // rejects (a member merged meanwhile) pushes nothing: the next tick fetches
     // and merges again.
-    if let Err(reason) = git(&[
-        "push",
-        job.remote,
-        &format!("HEAD:refs/heads/{}", job.branch),
-    ]) {
+    // Local mode moves the local feature branch the same guarded way: never
+    // one checked out in another worktree (the owner lane's), never past a
+    // member that merged meanwhile.
+    let Some(remote) = job.remote.name() else {
+        if let Err(reason) = gear_app::origin::move_branch(work, job.branch, &tip) {
+            let _ = git(&["reset", "--hard", &feature_ref]);
+            return Err(GearError::new(
+                ErrorCode::BadFormat,
+                format!("move {} to the refresh: {reason}", job.branch),
+            ));
+        }
+        return Ok(Refresh::Refreshed { tip, subject });
+    };
+    if let Err(reason) = git(&["push", remote, &format!("HEAD:refs/heads/{}", job.branch)]) {
         let _ = git(&["reset", "--hard", &feature_ref]);
         return Err(GearError::new(
             ErrorCode::BadFormat,
-            format!("push {} to {}: {reason}", job.branch, job.remote),
+            format!("push {} to {}: {reason}", job.branch, remote),
         ));
     }
     // The push moved the remote's branch: the tip this read is the one the
     // review and the merge that follows see.
     let _ = git(&[
         "update-ref",
-        &format!("refs/remotes/{}/{}", job.remote, job.branch),
+        &format!("refs/remotes/{}/{}", remote, job.branch),
         &tip,
     ]);
     Ok(Refresh::Refreshed { tip, subject })

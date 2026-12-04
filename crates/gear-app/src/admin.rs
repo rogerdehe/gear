@@ -656,6 +656,38 @@ pub fn with_own_integration(text: &str, others: &[(String, String)]) -> Option<S
     Some(updated)
 }
 
+/// Local mode by itself (zero config): when the config names no
+/// `[conventions] remote` and the project's repository has no git remote at
+/// all (a fresh `git init`), the config with `remote = ""` in
+/// `[conventions]`. `None` when the config names a remote (a remote it names
+/// that the repository lacks stays an error at the first fetch, never a quiet
+/// switch to local mode), when the repository has a remote, or when git cannot
+/// read it.
+pub fn with_local_mode(text: &str) -> Option<String> {
+    let names_one = text.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("remote") && line["remote".len()..].trim_start().starts_with('=')
+    });
+    if names_one {
+        return None;
+    }
+    let config = config::parse(text).ok()?;
+    let repo = config.root_repo();
+    if !crate::origin::has_no_remote(std::path::Path::new(&repo.path)) {
+        return None;
+    }
+    let line = "remote = \"\"   # local mode: the repository has no git remote, so every hand-off is a local branch";
+    let updated = match text.find("[conventions]\n") {
+        Some(at) => {
+            let after = at + "[conventions]\n".len();
+            format!("{}{line}\n{}", &text[..after], &text[after..])
+        }
+        None => format!("{}\n\n[conventions]\n{line}\n", text.trim_end()),
+    };
+    config::parse(&updated).ok()?;
+    Some(updated)
+}
+
 /// The repo path and integration branch `config` shares with `other`: the same
 /// repository (by canonical path) merging into the same branch.
 fn shared_integration(
@@ -887,7 +919,7 @@ fn move_seat_branches(
     project: &str,
     old_template: &str,
     new_template: &str,
-    remote: &str,
+    remote: &crate::origin::Origin,
     voyage: &str,
 ) -> GearResult<Vec<String>> {
     let seats = store.read(|tx| Ok(tx.seats_of_project(project)?))?;
@@ -942,7 +974,10 @@ fn move_seat_branches(
                 seat.name
             ),
         };
+        // Local mode: the renamed branch is the only one, nothing to move.
+        let remote = remote.name().unwrap_or_default();
         if renamed.is_ok()
+            && !remote.is_empty()
             && crate::base::may_delete_branch(&old_branch)
             && remote_has_branch(&path, remote, &old_branch)
         {
