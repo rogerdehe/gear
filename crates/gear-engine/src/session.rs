@@ -326,7 +326,29 @@ pub(crate) fn round_session(
                 && s["result"] == "resume"
         })
         .and_then(|s| s["target"].as_str().map(str::to_string));
-    Ok(resumed.or_else(|| round.sessions.last().cloned()))
+    if resumed.is_some() {
+        return Ok(resumed);
+    }
+    // The round's last session the seat's current CLI ran: a session of
+    // another CLI is no conversation of this one (spider M1.1: Claude Code
+    // was asked to resume a Codex session after the seat moved CLIs; the
+    // re-review rule of T-499 already said so, this is the open round's).
+    let current = generation
+        .map(|generation| tx.get_binding(&round.seat, generation))
+        .transpose()?
+        .flatten()
+        .map(|binding| binding.kind);
+    let key = crate::rounds::key_of(round);
+    for session in round.sessions.iter().rev() {
+        let owner = tx
+            .get_meta(&crate::rounds::session_cli_key(&key, session))?
+            .filter(|cli| !cli.is_empty())
+            .unwrap_or_else(|| round.cli.clone());
+        if current.as_deref().map_or(true, |cli| cli == owner) {
+            return Ok(Some(session.clone()));
+        }
+    }
+    Ok(None)
 }
 
 /// The session step of a **lane** round (design §3.2 steps 2-3, §13.4).

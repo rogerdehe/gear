@@ -1383,8 +1383,15 @@ pub fn restart_reviewers(
         if flag.is_none() {
             continue;
         }
-        // A working reviewer restarts right after its verdict.
+        // A working reviewer restarts right after its verdict. One whose
+        // agent is not working (stopped at a quota line, gone, waiting at a
+        // prompt) gives no verdict: it is let go now, and the engine starts
+        // its review again on a reviewer from the review chain (spider M1.1:
+        // a quota-dead codex held a review while the restart waited).
         if seat.state == SeatState::Active && seat.task_id.is_some() {
+            if stop_stuck_reviewer(store, herdr, profiles, &seat, now)? {
+                restarted.push(seat.id.clone());
+            }
             continue;
         }
         if seat.state != SeatState::Standby {
@@ -1401,6 +1408,56 @@ pub fn restart_reviewers(
         }
     }
     Ok(restarted)
+}
+
+/// A working reviewer the captain restarts whose agent is not working: its
+/// agent exits, then the seat is let go with its review, which the engine
+/// starts again. `true` once the seat is let go. A reviewer at work keeps the
+/// request until its verdict.
+fn stop_stuck_reviewer(
+    store: &mut Store,
+    herdr: &mut dyn HerdrAct,
+    profiles: &std::collections::BTreeMap<String, gear_herdr::Profile>,
+    seat: &SeatRow,
+    now: Ts,
+) -> GearResult<bool> {
+    let pane = binding_pane(store, seat)
+        .map_err(|detail| gear_model::GearError::new(gear_model::ErrorCode::BadFormat, detail))?;
+    let agent = match pane.as_deref() {
+        Some(pane) => match herdr.agent_get(pane) {
+            Ok(agent) => agent,
+            Err(_) => return Ok(false),
+        },
+        None => None,
+    };
+    if let Some(agent) = agent {
+        if agent.agent_status == gear_herdr::AgentStatus::Working {
+            return Ok(false);
+        }
+        // The profile's own goodbye; the next tick finds the pane a shell.
+        if let (Some(pane), Some(profile)) = (pane.as_deref(), profiles.get(&seat.profile)) {
+            if let Some(command) = profile.exit_command.as_deref() {
+                if let Some(name) = crate::names::live_name(herdr, pane) {
+                    let _ = herdr.prompt(&name, command);
+                }
+            } else if !profile.exit_keys.is_empty() {
+                let _ = herdr.send_keys(pane, &profile.exit_keys);
+            }
+        }
+        return Ok(false);
+    }
+    store.write(|tx| {
+        tx.clear_seat_task(&seat.id)?;
+        tx.set_seat_state(
+            &seat.id,
+            SeatState::Releasing,
+            Some("restarted by the captain mid-review: its agent was not working; the review starts again"),
+            now,
+        )?;
+        tx.set_meta(&restart_key(&seat.id), "")?;
+        tx.set_meta(&restart_phase_key(&seat.id), "")
+    })?;
+    Ok(true)
 }
 
 /// The key the plan's `- restart <reviewer>` writes (T-709): the seat whose
@@ -4976,5 +5033,44 @@ profile = "codex"
         let after = store.read(|tx| tx.get_seat("p:r-1")).unwrap().unwrap();
         assert_eq!(after.state, SeatState::Standby);
         assert!(after.task_id.is_none());
+    }
+
+    /// spider M1.1: a working reviewer whose agent stopped (a quota line)
+    /// never gives the verdict its restart waits for: its agent is told to
+    /// quit, and once it is gone the seat is let go and its review starts
+    /// again.
+    #[test]
+    fn restart_of_a_stuck_working_reviewer_lets_it_go_with_its_review() {
+        let mut store = world(TaskState::Verifying, "w2:p1", "codex");
+        let mut herdr = FakeHerdr::new();
+        herdr.add_agent_named("w2:p1", "codex", gear_herdr::AgentStatus::Idle, "p-r-1");
+        store
+            .write(|tx| {
+                tx.set_meta(
+                    "engine.restart-request.p:r-1",
+                    &serde_json::json!({ "at": T0 }).to_string(),
+                )
+            })
+            .unwrap();
+        let cfg = review_cfg();
+
+        let first =
+            restart_reviewers(&mut store, &mut herdr, &cfg, &cfg.profiles, "p", T0 + 10).unwrap();
+        assert!(first.is_empty(), "{first:?}");
+        assert!(
+            herdr.calls.iter().any(|call| matches!(
+                call,
+                Call::Prompt { pane, text, .. } if pane == "w2:p1" && text == "/quit"
+            )),
+            "the stopped agent is told to quit"
+        );
+
+        herdr.add_shell("w2:p1");
+        let second =
+            restart_reviewers(&mut store, &mut herdr, &cfg, &cfg.profiles, "p", T0 + 20).unwrap();
+        assert_eq!(second, vec!["p:r-1".to_string()]);
+        let after = store.read(|tx| tx.get_seat("p:r-1")).unwrap().unwrap();
+        assert_eq!(after.state, SeatState::Releasing, "the seat is let go");
+        assert!(after.task_id.is_none(), "its review goes back to the queue");
     }
 }
