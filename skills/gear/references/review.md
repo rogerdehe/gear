@@ -9,8 +9,9 @@ Read the task packet (`gear --show T-<n>`): the contract (goal, acceptance, the 
 1. **Independent.** Judge from the packet, the diff and the code. Do not change the reviewed branch or the candidate; do not fix anything.
 2. **Verified facts (mechanical acceptance).** Run them yourself on the reviewed commit; never copy the writer's numbers:
    - the packet's acceptance commands pass, and the build has zero warnings;
-   - the changed files are only the ones the contract allows;
-   - the candidate merges into the integration branch without conflicts.
+   - the changed files are only the ones the contract allows.
+
+   A conflict with the integration branch is no fail: another task merged after the hand-in, and the merge settles it (the lane merges the integration branch into its task branch, resolves, pushes, and the gate judges the remerge). Name the conflicting paths in your review and judge the work itself.
 3. **Required conclusions**, in this order:
    - **spec compliance** — what is missing, extra or misunderstood against the contract;
    - **findings** — severity, `file:line`, and why it matters;
@@ -63,7 +64,7 @@ Reviewed: <branch> @ <short sha>   Reviewer: <agent name> (<model>)   Round: 1 |
 - build: <command> → clean | <warnings/errors>
 - tests: <command> → <N passed / M failed: names>
 - allowed files: ok | <unexpected paths>
-- merges into <integration branch>: clean | <conflicting paths>
+- merges into <integration branch>: clean | <conflicting paths> (logged, not blocking)
 
 ## Spec compliance
 - ok | missing: … | extra: … | misunderstood: …

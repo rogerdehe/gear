@@ -2095,11 +2095,13 @@ fn tell_captain_failed(
     // (MissHerAI T-19, 2026-11-17: the captain had to guess).
     if reason.contains("conflict") {
         body.push_str(&format!(
-            "\na conflict fails again on a plain remerge. Either send it back: a fail verdict \
-             on {task} with `rework=\"merge the integration branch and resolve the conflict\"`; \
-             or merge the candidate into the integration branch by hand{push}, and then \
-             `- remerge {task}` records it as merged",
+            "\na conflict fails again on a plain remerge, and it is no rework: tell the task's lane \
+             to merge the integration branch into the task's branch, \
+             resolve the conflict there and {publish}; then `- remerge {task}` merges that branch \
+             and the gate judges it, with no new review. Or merge the candidate into the \
+             integration branch by hand{push}, and then `- remerge {task}` records it as merged",
             push = if local { "" } else { ", push" },
+            publish = if local { "commit" } else { "push" },
         ));
     }
     store.write(|tx| {
@@ -10770,7 +10772,7 @@ mod tests {
     /// A conflict's item says what settles it (MissHerAI T-19, 2026-11-17): a
     /// plain remerge fails again on the same conflict.
     #[test]
-    fn a_conflicts_item_names_the_rework_and_the_hand_merge() {
+    fn a_conflicts_item_names_the_lanes_fix_and_the_hand_merge() {
         let mut store = world(TaskState::Ready);
         lost_task(&mut store, "abc1234", OpState::Failed, 5);
         let op = store.read(|tx| tx.get_op("p", "O-1")).unwrap().unwrap();
@@ -10783,7 +10785,17 @@ mod tests {
         )
         .unwrap();
         let items = failed_items(&mut store, "T-5");
-        assert!(items[0].body.contains("rework="), "{}", items[0].body);
+        // spider M1.1: a conflict is no rework; the lane's merge of the
+        // integration branch and a remerge settle it, with no new review.
+        assert!(!items[0].body.contains("rework="), "{}", items[0].body);
+        assert!(
+            items[0]
+                .body
+                .contains("merge the integration branch into the task's branch")
+                && items[0].body.contains("with no new review"),
+            "{}",
+            items[0].body
+        );
         assert!(
             items[0]
                 .body
