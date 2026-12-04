@@ -917,34 +917,63 @@ fn rework_section(
     if attempt < 2 {
         return Ok(String::new());
     }
-    let (note, previous) = store.read(|tx| {
+    // The round before is the last attempt that was not set aside: an attempt
+    // abandoned before its hand-in (hold, a contract renewal) has no review and
+    // no verdict (spider T-14: attempt 2's reviewer looked for attempt 1's).
+    let (note, earlier) = store.read(|tx| {
+        let earlier: Vec<gear_store::AttemptRow> = tx
+            .attempts_of_task(project, task)?
+            .into_iter()
+            .filter(|row| row.n < attempt)
+            .collect();
         Ok((
             tx.get_task(project, task)?
                 .and_then(|row| row.rework_note)
                 .unwrap_or_default(),
-            tx.get_attempt(project, task, attempt - 1)?
-                .and_then(|row| row.candidate),
+            earlier,
         ))
     })?;
+    let reviewed = earlier
+        .iter()
+        .rev()
+        .find(|row| row.state != AttemptState::Abandoned);
+    let set_aside: Vec<String> = earlier
+        .iter()
+        .filter(|row| row.state == AttemptState::Abandoned && reviewed.is_none_or(|r| row.n > r.n))
+        .map(|row| row.n.to_string())
+        .collect();
+    let aside = if set_aside.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Attempt {} was set aside before its hand-in: it has no review and no verdict.\n",
+            set_aside.join(", ")
+        )
+    };
+    let Some(reviewed) = reviewed else {
+        return Ok(format!(
+            "\n## Earlier attempts\n{aside}No earlier attempt was reviewed: review this one in full against the goal below.\n"
+        ));
+    };
     let note = note.trim();
     let body = if note.is_empty() {
         "(no rework note was written; the verdict of the round before is the instruction)\n"
     } else {
         note
     };
-    // T-480: the rework's review is the continuation of the review of attempt
-    // n-1. The delta between the two candidates is the change to judge first;
-    // the whole change is still named below.
+    // T-480: the rework's review is the continuation of the review of the
+    // round before. The delta between the two candidates is the change to
+    // judge first; the whole change is still named below.
     let fetch = fetch_and(remote);
-    let delta = match previous {
+    let delta = match reviewed.candidate.as_deref() {
         Some(previous) => format!(
             "The change to judge first: `{fetch}git diff {previous}..{candidate}` (two dots: what attempt {attempt} changed since attempt {})\n",
-            attempt - 1
+            reviewed.n
         ),
         None => String::new(),
     };
     Ok(format!(
-        "\n## Rework (attempt {attempt}, applied to the round before) — where it differs from the goal below, this text governs\n{body}\n{delta}"
+        "\n## Rework (attempt {attempt}, applied to the round before) — where it differs from the goal below, this text governs\n{aside}{body}\n{delta}"
     ))
 }
 
@@ -7048,6 +7077,50 @@ review = [{ model = "gpt-6.1-sol", cli = "codex", args = ["-c", "model_reasoning
             direction[rework_at..goal_at].contains("F1: the rework is missing — add the guard"),
             "{direction}"
         );
+    }
+
+    /// spider T-14: attempt 1 was set aside before its hand-in, so attempt 2's
+    /// packet says there is no earlier review instead of pointing at a verdict
+    /// that does not exist.
+    #[test]
+    fn a_packet_after_a_set_aside_attempt_says_there_is_no_earlier_review() {
+        let mut store = world(CONFIG);
+        store
+            .write(|tx| {
+                let mut first = tx.get_attempt("p", "T-1", 1)?.unwrap();
+                first.state = AttemptState::Abandoned;
+                first.candidate = None;
+                tx.update_attempt(&first)?;
+                let mut task = tx.get_task("p", "T-1")?.unwrap();
+                task.state = gear_model::TaskState::Ready;
+                tx.update_task(&task)?;
+                gear_app::tasks::start_attempt(tx, "p", "T-1", "p:heat", 1, T0 + 11)?;
+                gear_app::tasks::on_delivery_confirmed(tx, "p", "T-1", 2, T0 + 12)?;
+                gear_app::tasks::submit_result(
+                    tx,
+                    "p",
+                    "T-1",
+                    2,
+                    1,
+                    "def5678",
+                    "ops/reports/T-1.md",
+                    T0 + 13,
+                )
+            })
+            .unwrap();
+        let config = gear_app::config::parse(CONFIG).unwrap();
+        let packet = review_packet_for(&mut store, &config, "T-1", 2, "def5678", WORKTREE).unwrap();
+        assert!(
+            packet.contains(
+                "Attempt 1 was set aside before its hand-in: it has no review and no verdict."
+            ),
+            "{packet}"
+        );
+        assert!(
+            packet.contains("No earlier attempt was reviewed"),
+            "{packet}"
+        );
+        assert!(!packet.contains("## Rework (attempt 2"), "{packet}");
     }
 
     /// T-456: a review packet is refused when it names a candidate that is not

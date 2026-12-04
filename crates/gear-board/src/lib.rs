@@ -1496,10 +1496,21 @@ pub fn overlap_line(overlap: &Overlap) -> String {
     } else {
         "integration".to_string()
     };
-    format!(
-        "overlap: {} shares {} with {integration}",
-        overlap.task,
+    // A long list buries the output (spider M1.1: 50+ files per task): the
+    // count and the first few name it.
+    const SHOWN: usize = 5;
+    let files = if overlap.files.len() > SHOWN {
+        format!(
+            "{} files ({}, …)",
+            overlap.files.len(),
+            overlap.files[..SHOWN].join(", ")
+        )
+    } else {
         overlap.files.join(", ")
+    };
+    format!(
+        "overlap: {} shares {files} with {integration}",
+        overlap.task
     )
 }
 
@@ -2986,6 +2997,21 @@ fn write_error(e: std::io::Error) -> GearError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// spider M1.1: a long overlap names the count and the first five files.
+    #[test]
+    fn a_long_overlap_names_the_count_and_the_first_files() {
+        let overlap = Overlap {
+            task: "T-1".into(),
+            repo: String::new(),
+            integration: "dev".into(),
+            files: (1..=8).map(|n| format!("src/f{n}.rs")).collect(),
+        };
+        assert_eq!(
+            overlap_line(&overlap),
+            "overlap: T-1 shares 8 files (src/f1.rs, src/f2.rs, src/f3.rs, src/f4.rs, src/f5.rs, …) with dev"
+        );
+    }
 
     /// M7.2: the board stops for a binary replaced on disk, once the new file
     /// has settled, and never for the binary it started from.

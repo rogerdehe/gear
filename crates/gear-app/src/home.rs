@@ -135,7 +135,22 @@ pub fn build_with_agents(
         // update is shown as the version the lane will work to, and recording
         // this view adopts it (T-8, design/06).
         if seat.role != SeatRole::Captain {
-            if let Some(attempt) = tx.open_attempts_of_seat(&seat_id)?.first() {
+            // The attempt the page shows (spider M1.1: a lane holding several
+            // open attempts was shown the oldest — often handed in, which
+            // adopts nothing — so an edited task's update was never adopted
+            // and its block and result were refused): one with a contract
+            // update to adopt comes first, then one still worked on before a
+            // handed-in one, the newest first.
+            let mut open = tx.open_attempts_of_seat(&seat_id)?;
+            open.sort_by_key(|attempt| {
+                let submitted = attempt.state == gear_model::AttemptState::Submitted;
+                let update = !submitted
+                    && attempt
+                        .pending_update
+                        .is_some_and(|version| version > attempt.adopted_version);
+                (!update, submitted, std::cmp::Reverse(attempt.started))
+            });
+            if let Some(attempt) = open.first() {
                 let version = attempt.pending_update.unwrap_or(attempt.adopted_version);
                 let goal = tx
                     .get_contract(&ctx.project, &attempt.task, version)?
@@ -191,6 +206,19 @@ pub fn build_with_agents(
                     (!thread.open.is_empty()).then_some(thread)
                 })
                 .collect();
+            // A failed review waits for the captain's verdict: the task stays
+            // verifying and no rework goes until the line is written.
+            let fails = crate::tasks::fails_waiting_for_verdict(tx, &ctx.project)?;
+            if !fails.is_empty() {
+                lines.push(String::new());
+                lines.push(format!("VERDICTS TO WRITE ({})", fails.len()));
+                for (task, attempt, hint) in &fails {
+                    lines.push(format!(
+                        "  {task} attempt {attempt}: the review failed; its rework is delivered once you write the verdict: {}",
+                        verdict_command(hint)
+                    ));
+                }
+            }
             if !batch.is_empty() {
                 lines.push(String::new());
                 lines.push(format!("INBOX ({} threads)", batch.len()));

@@ -135,6 +135,10 @@ struct Input {
     /// The project's `[conventions].remote` (T-262): the remote the scan reads
     /// the branches from (the local branches in local mode).
     remote: gear_app::origin::Origin,
+    /// The project's voyage folder template: its records (reports, reviews)
+    /// are no shared source (spider M1.1: every overlap listed 50+ report
+    /// files).
+    voyage_dir: String,
     tasks: Vec<TaskIn>,
     handins: String,
 }
@@ -502,6 +506,7 @@ fn inputs(store: &mut Store, project: &str, now: Ts) -> GearResult<Vec<Input>> {
                 repo: repo.path.into(),
                 integration: repo.integration,
                 remote: config.conventions.remote.clone(),
+                voyage_dir: repo.voyage_dir.clone(),
                 tasks: entries,
                 handins,
             });
@@ -675,7 +680,9 @@ fn scan(input: &Input) -> Result<Findings, String> {
         let Some(head) = head else {
             continue;
         };
-        let files = changed(&input.repo, &base_tip, &head)?;
+        let mut files = changed(&input.repo, &base_tip, &head)?;
+        files
+            .retain(|file| !crate::merge::is_under_voyage(file, &input.voyage_dir, &input.project));
         if files.is_empty() {
             continue;
         } // includes already integrated Done branches

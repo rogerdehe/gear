@@ -2095,11 +2095,13 @@ fn tell_captain_failed(
     // (MissHerAI T-19, 2026-11-17: the captain had to guess).
     if reason.contains("conflict") {
         body.push_str(&format!(
-            "\na conflict fails again on a plain remerge. Either send it back: a fail verdict \
-             on {task} with `rework=\"merge the integration branch and resolve the conflict\"`; \
-             or merge the candidate into the integration branch by hand{push}, and then \
-             `- remerge {task}` records it as merged",
+            "\na conflict fails again on a plain remerge, and it is no rework: tell the task's lane \
+             to merge the integration branch into the task's branch, \
+             resolve the conflict there and {publish}; then `- remerge {task}` merges that branch \
+             and the gate judges it, with no new review. Or merge the candidate into the \
+             integration branch by hand{push}, and then `- remerge {task}` records it as merged",
             push = if local { "" } else { ", push" },
+            publish = if local { "commit" } else { "push" },
         ));
     }
     store.write(|tx| {
@@ -5966,7 +5968,7 @@ fn reports_only(paths: &[String], voyage_dir: &str, project: &str) -> bool {
 /// Is `path` under the project's voyage folder, with `{milestone}` matching any
 /// one folder? The templates GEAR validates name `{milestone}`, so a template
 /// without it is no voyage folder at all.
-fn is_under_voyage(path: &str, voyage_dir: &str, project: &str) -> bool {
+pub(crate) fn is_under_voyage(path: &str, voyage_dir: &str, project: &str) -> bool {
     let template = voyage_dir.replace("{project}", project);
     let Some(at) = template.find("{milestone}") else {
         return false;
@@ -7660,6 +7662,38 @@ fn close_settled_task_items(store: &mut Store, project: &str, now: Ts) -> GearRe
                         now,
                     )?;
                 }
+            }
+        }
+        // An item the captain set waiting on a task (`--wait T-<n>`) comes
+        // back once that task's work merged or the task was cancelled (spider
+        // M1.1: T-35's merge-failed item waited on T-34 and could not be
+        // quieted).
+        for item in tx.open_messages_of_project(project)? {
+            if item.state != MsgState::Waiting || item.wait_until.is_some_and(|at| at <= now) {
+                continue;
+            }
+            let Some(on) = item
+                .wait_on
+                .as_deref()
+                .filter(|on| gear_app::mail::is_task_id(on))
+            else {
+                continue;
+            };
+            let Some(task) = tx.get_task(project, on)? else {
+                continue;
+            };
+            if task.state == TaskState::Cancelled
+                || gear_app::tasks::work_landed(tx, project, &task.id)?
+            {
+                tx.update_message_state(
+                    project,
+                    &item.id,
+                    MsgState::Waiting,
+                    item.result.as_deref(),
+                    Some(on),
+                    Some(now),
+                    now,
+                )?;
             }
         }
         Ok(())
@@ -10444,6 +10478,68 @@ mod tests {
         assert_eq!(state(&mut store), MsgState::Resolved, "its work landed");
     }
 
+    /// spider M1.1: an item the captain set waiting on a task (`--wait T-5`)
+    /// comes back when that task's work merges, not before.
+    #[test]
+    fn an_item_waiting_on_a_task_comes_back_when_that_task_merges() {
+        let mut store = world(TaskState::Ready);
+        let mut herdr = gear_herdr::fake::FakeHerdr::new();
+        let cfg = test_cfg();
+        lost_task(&mut store, "abc1234", OpState::Failed, 5);
+        let far = 1_000_000;
+        store
+            .write(|tx| {
+                let mut other = tx.get_task("p", "T-5")?.unwrap();
+                other.id = "T-9".into();
+                tx.insert_task(&other)?;
+                let item = tx.insert_message(&gear_store::NewMessage {
+                    meta: None,
+                    project: "p".into(),
+                    thread: failed_thread("T-9"),
+                    task: Some("T-9".into()),
+                    attempt: Some(1),
+                    sender: "engine".into(),
+                    sender_gen: 0,
+                    recipient: "p:captain".into(),
+                    kind: gear_model::MsgKind::System,
+                    urgent: true,
+                    body: "the merge of T-9 failed".into(),
+                    reply_to: None,
+                    needs_ack: false,
+                    state: MsgState::Open,
+                    created: 5,
+                })?;
+                tx.update_message_state(
+                    "p",
+                    &item.id,
+                    MsgState::Waiting,
+                    None,
+                    Some("T-5"),
+                    Some(far),
+                    6,
+                )
+            })
+            .unwrap();
+        let item = |store: &mut Store| {
+            store
+                .read(|tx| tx.thread_messages("p", &failed_thread("T-9")))
+                .unwrap()
+                .remove(0)
+        };
+        let at = 10 + LOST_SCAN_EVERY_S;
+        merge_passed(&mut store, &mut herdr, &cfg, "p", at).unwrap();
+        assert_eq!(item(&mut store).wait_until, Some(far), "T-5 has not merged");
+
+        store
+            .write(|tx| tx.set_attempt_time("p", "T-5", 1, AttemptStep::Merged, at + 1))
+            .unwrap();
+        let later = at + 2 + LOST_SCAN_EVERY_S;
+        merge_passed(&mut store, &mut herdr, &cfg, "p", later).unwrap();
+        let back = item(&mut store);
+        assert_eq!(back.state, MsgState::Waiting, "{back:?}");
+        assert_eq!(back.wait_until, Some(later), "due again: {back:?}");
+    }
+
     /// Lawrence M-2223: the merge-failed item of a task carried by another
     /// waits, quiet, while the carrier has not merged, and closes once the
     /// work lands.
@@ -10676,7 +10772,7 @@ mod tests {
     /// A conflict's item says what settles it (MissHerAI T-19, 2026-11-17): a
     /// plain remerge fails again on the same conflict.
     #[test]
-    fn a_conflicts_item_names_the_rework_and_the_hand_merge() {
+    fn a_conflicts_item_names_the_lanes_fix_and_the_hand_merge() {
         let mut store = world(TaskState::Ready);
         lost_task(&mut store, "abc1234", OpState::Failed, 5);
         let op = store.read(|tx| tx.get_op("p", "O-1")).unwrap().unwrap();
@@ -10689,7 +10785,17 @@ mod tests {
         )
         .unwrap();
         let items = failed_items(&mut store, "T-5");
-        assert!(items[0].body.contains("rework="), "{}", items[0].body);
+        // spider M1.1: a conflict is no rework; the lane's merge of the
+        // integration branch and a remerge settle it, with no new review.
+        assert!(!items[0].body.contains("rework="), "{}", items[0].body);
+        assert!(
+            items[0]
+                .body
+                .contains("merge the integration branch into the task's branch")
+                && items[0].body.contains("with no new review"),
+            "{}",
+            items[0].body
+        );
         assert!(
             items[0]
                 .body
