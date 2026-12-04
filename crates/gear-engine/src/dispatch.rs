@@ -583,7 +583,26 @@ pub(crate) fn ready_tasks_of(tx: &Tx<'_>, seat: &SeatRow) -> GearResult<Vec<Task
                     .map(|attempts| !attempts.is_empty())
                     .unwrap_or(false)
         })
-        .collect())
+        .collect::<Vec<_>>())
+    .map(|mut ready| {
+        // A rework goes before the lane's other queued tasks (spider M1.1:
+        // T-34's merge failed, the fix was ready, and it waited about two hours
+        // behind three tasks while a task depending on it rang). A rework is
+        // a task whose last attempt was rejected, or accepted and its merge
+        // failed; an attempt set aside by hold is not one. The sort is stable,
+        // so rank order holds within each group.
+        ready.sort_by_key(|task| !is_rework(tx, &seat.project, task));
+        ready
+    })
+}
+
+/// Whether the task's next attempt is a rework: its last attempt was rejected
+/// by review, or accepted and the merge failed (the task is ready again).
+fn is_rework(tx: &Tx<'_>, project: &str, task: &TaskRow) -> bool {
+    tx.attempts_of_task(project, &task.id)
+        .ok()
+        .and_then(|attempts| attempts.last().map(|last| last.state))
+        .is_some_and(|state| matches!(state, AttemptState::Rejected | AttemptState::Accepted))
 }
 
 /// Where a lane reads a task packet: the CLI shows the rendered packet.
@@ -1897,6 +1916,47 @@ mod tests {
         assert!(!text.contains("Resume"), "not a resume: {text}");
     }
 
+    /// spider M1.1: a rework (rejected, or accepted with a failed merge) goes
+    /// before the lane's other queued tasks, whatever their rank; a task whose
+    /// attempt was set aside by hold keeps its rank.
+    #[test]
+    fn a_rework_goes_before_the_lanes_other_queued_tasks() {
+        for state in [AttemptState::Rejected, AttemptState::Accepted] {
+            let mut store = world_with_a_first_attempt(state);
+            store
+                .write(|tx| {
+                    let mut task = tx.get_task("p", "T-1")?.unwrap();
+                    task.rank = 9;
+                    tx.update_task(&task)?;
+                    let mut ahead = ready_task("T-2");
+                    ahead.rank = 2;
+                    tx.insert_task(&ahead)
+                })
+                .unwrap();
+            let ready = store
+                .read(|tx| ready_tasks_of(tx, &tx.get_seat("p:heat")?.unwrap()))
+                .unwrap();
+            let ids: Vec<&str> = ready.iter().map(|task| task.id.as_str()).collect();
+            assert_eq!(ids, ["T-1", "T-2"], "{state:?}");
+        }
+        let mut store = world_with_a_first_attempt(AttemptState::Abandoned);
+        store
+            .write(|tx| {
+                let mut task = tx.get_task("p", "T-1")?.unwrap();
+                task.rank = 9;
+                tx.update_task(&task)?;
+                let mut ahead = ready_task("T-2");
+                ahead.rank = 2;
+                tx.insert_task(&ahead)
+            })
+            .unwrap();
+        let ready = store
+            .read(|tx| ready_tasks_of(tx, &tx.get_seat("p:heat")?.unwrap()))
+            .unwrap();
+        let ids: Vec<&str> = ready.iter().map(|task| task.id.as_str()).collect();
+        assert_eq!(ids, ["T-2", "T-1"], "a task set aside keeps its rank");
+    }
+
     /// Lawrence M-2510: a rework whose task gained a dep that is still
     /// verifying is delivered (a dep holds only the first start and the
     /// merge); before, `start_attempt` refused it and every tick failed.
@@ -2440,7 +2500,7 @@ mod tests {
         let mut store = integration_task_world(Some(AttemptState::Rejected));
         assert_eq!(
             ready_ids(&mut store),
-            vec!["T-1".to_string(), "T-9".to_string()],
+            vec!["T-9".to_string(), "T-1".to_string()],
             "the integration task's rework is the owner lane's work"
         );
         assert_the_rework_lands_on_the_feature_branch(&mut store);
@@ -2454,7 +2514,7 @@ mod tests {
         let mut store = integration_task_world(Some(AttemptState::Accepted));
         assert_eq!(
             ready_ids(&mut store),
-            vec!["T-1".to_string(), "T-9".to_string()],
+            vec!["T-9".to_string(), "T-1".to_string()],
             "the reopened integration task is the owner lane's work"
         );
         assert_the_rework_lands_on_the_feature_branch(&mut store);

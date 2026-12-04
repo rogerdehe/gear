@@ -1608,6 +1608,16 @@ fn declare_wait(
     Ok(())
 }
 
+/// How long an item waiting on a task (`--wait T-<n>`) waits at most: the
+/// engine wakes it when that task's work merges, or the task is cancelled.
+pub const TASK_WAIT_BACKSTOP_S: Ts = 7 * 24 * 3600;
+
+/// Whether `text` is a task id (`T-<digits>`).
+pub fn is_task_id(text: &str) -> bool {
+    text.strip_prefix("T-")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// `gear send` (captain only). Each id must be in this project, addressed to
 /// the captain, Open or Waiting (Info may only be resolved). Resolve → Resolved; Wait → Waiting until
 /// wait_until (required; wait_on is an optional label); Note → state unchanged,

@@ -7662,6 +7662,38 @@ fn close_settled_task_items(store: &mut Store, project: &str, now: Ts) -> GearRe
                 }
             }
         }
+        // An item the captain set waiting on a task (`--wait T-<n>`) comes
+        // back once that task's work merged or the task was cancelled (spider
+        // M1.1: T-35's merge-failed item waited on T-34 and could not be
+        // quieted).
+        for item in tx.open_messages_of_project(project)? {
+            if item.state != MsgState::Waiting || item.wait_until.is_some_and(|at| at <= now) {
+                continue;
+            }
+            let Some(on) = item
+                .wait_on
+                .as_deref()
+                .filter(|on| gear_app::mail::is_task_id(on))
+            else {
+                continue;
+            };
+            let Some(task) = tx.get_task(project, on)? else {
+                continue;
+            };
+            if task.state == TaskState::Cancelled
+                || gear_app::tasks::work_landed(tx, project, &task.id)?
+            {
+                tx.update_message_state(
+                    project,
+                    &item.id,
+                    MsgState::Waiting,
+                    item.result.as_deref(),
+                    Some(on),
+                    Some(now),
+                    now,
+                )?;
+            }
+        }
         Ok(())
     })
 }
@@ -10442,6 +10474,68 @@ mod tests {
         )
         .unwrap();
         assert_eq!(state(&mut store), MsgState::Resolved, "its work landed");
+    }
+
+    /// spider M1.1: an item the captain set waiting on a task (`--wait T-5`)
+    /// comes back when that task's work merges, not before.
+    #[test]
+    fn an_item_waiting_on_a_task_comes_back_when_that_task_merges() {
+        let mut store = world(TaskState::Ready);
+        let mut herdr = gear_herdr::fake::FakeHerdr::new();
+        let cfg = test_cfg();
+        lost_task(&mut store, "abc1234", OpState::Failed, 5);
+        let far = 1_000_000;
+        store
+            .write(|tx| {
+                let mut other = tx.get_task("p", "T-5")?.unwrap();
+                other.id = "T-9".into();
+                tx.insert_task(&other)?;
+                let item = tx.insert_message(&gear_store::NewMessage {
+                    meta: None,
+                    project: "p".into(),
+                    thread: failed_thread("T-9"),
+                    task: Some("T-9".into()),
+                    attempt: Some(1),
+                    sender: "engine".into(),
+                    sender_gen: 0,
+                    recipient: "p:captain".into(),
+                    kind: gear_model::MsgKind::System,
+                    urgent: true,
+                    body: "the merge of T-9 failed".into(),
+                    reply_to: None,
+                    needs_ack: false,
+                    state: MsgState::Open,
+                    created: 5,
+                })?;
+                tx.update_message_state(
+                    "p",
+                    &item.id,
+                    MsgState::Waiting,
+                    None,
+                    Some("T-5"),
+                    Some(far),
+                    6,
+                )
+            })
+            .unwrap();
+        let item = |store: &mut Store| {
+            store
+                .read(|tx| tx.thread_messages("p", &failed_thread("T-9")))
+                .unwrap()
+                .remove(0)
+        };
+        let at = 10 + LOST_SCAN_EVERY_S;
+        merge_passed(&mut store, &mut herdr, &cfg, "p", at).unwrap();
+        assert_eq!(item(&mut store).wait_until, Some(far), "T-5 has not merged");
+
+        store
+            .write(|tx| tx.set_attempt_time("p", "T-5", 1, AttemptStep::Merged, at + 1))
+            .unwrap();
+        let later = at + 2 + LOST_SCAN_EVERY_S;
+        merge_passed(&mut store, &mut herdr, &cfg, "p", later).unwrap();
+        let back = item(&mut store);
+        assert_eq!(back.state, MsgState::Waiting, "{back:?}");
+        assert_eq!(back.wait_until, Some(later), "due again: {back:?}");
     }
 
     /// Lawrence M-2223: the merge-failed item of a task carried by another

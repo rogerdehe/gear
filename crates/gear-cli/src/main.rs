@@ -207,9 +207,12 @@ struct ReplyCmd {
     #[arg(long, conflicts_with_all = ["wait", "note"])]
     resolve: bool,
     /// Keep the item waiting until WHO can answer; the text is answered to its
-    /// sender when that is a live seat.
+    /// sender when that is a live seat. WHO may be a task (`T-34`): the item
+    /// comes back when that task's work merges, or it is cancelled.
     #[arg(long, value_name = "WHO")]
     wait: Option<String>,
+    /// When the waiting item comes back (`+30m`, `+2h`, unix seconds).
+    /// Needed unless `--wait` names a task.
     #[arg(long, requires = "wait")]
     until: Option<String>,
     /// Keep the item open with the text as the captain's record on it; sent to nobody.
@@ -4412,17 +4415,20 @@ fn reply_mode(
         return Ok((ReplyMode::Reopen, None, None));
     }
     if let Some(who) = &c.wait {
-        let until = c.until.as_deref().ok_or_else(|| {
-            GearError::new(
-                gear_model::ErrorCode::BadFormat,
-                "--wait needs --until <t>".to_string(),
-            )
-        })?;
-        return Ok((
-            ReplyMode::Wait,
-            Some(who.clone()),
-            Some(parse_until(until, now)?),
-        ));
+        // A wait on a task comes back when the task's work merges (the engine
+        // wakes it); the week is only a backstop (spider M1.1: a merge-failed
+        // item that waited on another task rang every 15 minutes).
+        let until = match c.until.as_deref() {
+            Some(until) => parse_until(until, now)?,
+            None if gear_app::mail::is_task_id(who) => now + gear_app::mail::TASK_WAIT_BACKSTOP_S,
+            None => {
+                return Err(GearError::new(
+                    gear_model::ErrorCode::BadFormat,
+                    "--wait needs --until <t>, unless it names a task (T-<n>)".to_string(),
+                ))
+            }
+        };
+        return Ok((ReplyMode::Wait, Some(who.clone()), Some(until)));
     }
     if c.note || (c.downgrade && !c.resolve) {
         return Ok((ReplyMode::Note, None, None));
