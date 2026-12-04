@@ -1882,6 +1882,48 @@ merge_method = "merge"
         );
     }
 
+    /// Local mode (`remote = ""`): the landing merges the captain's local
+    /// records branch and moves the local integration branch with the guarded
+    /// update. The remote is never touched, and one item names the branch,
+    /// its commit and the push only a person makes.
+    #[test]
+    fn a_local_mode_landing_moves_the_local_integration_branch_and_names_the_push() {
+        let mut landed = Landed::new("local");
+        landed
+            .store
+            .write(|tx| {
+                let mut project = tx.get_project("p")?.unwrap();
+                project.config_toml = project
+                    .config_toml
+                    .replace("[conventions]\n", "[conventions]\nremote = \"\"\n");
+                tx.update_project(&project)
+            })
+            .unwrap();
+        // The records commit stays on the local seat branch, and the person's
+        // checkout stands on nothing GEAR moves.
+        sh(
+            &landed.work,
+            &format!(
+                "git checkout -q {CAP} && mkdir -p voyages/M1 && echo report > voyages/M1/report.md && \
+                 git add -A && git commit -q -m 'records of M1' && git checkout -q --detach dev"
+            ),
+        );
+
+        landed.reclaim(NOW + 600);
+
+        let log = sh(&landed.work, "git log --format=%s refs/heads/dev");
+        assert_eq!(log.lines().next(), Some("records: p M1"), "{log}");
+        assert_eq!(landed.dev_log(), "base", "the remote is untouched");
+        assert!(!landed.local_branch(CAP), "the records branch is closed");
+        let sha = sh(&landed.work, "git rev-parse refs/heads/dev");
+        let items = landed.items(&local_landing_thread("M1"));
+        assert_eq!(items.len(), 1, "{items:?}");
+        let body = &items[0].body;
+        assert!(body.contains("the local branch dev"), "{body}");
+        assert!(body.contains(&sha.trim()[..10]), "{body}");
+        assert!(body.contains(" push origin dev`"), "{body}");
+    }
+
     /// T-699: the records branch carries the voyage's records only. A code
     /// file is refused before anything is merged or deleted, and the item
     /// names it.

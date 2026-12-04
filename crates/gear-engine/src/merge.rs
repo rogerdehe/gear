@@ -2068,17 +2068,26 @@ fn tell_captain_failed(
     now: Ts,
 ) -> GearResult<()> {
     let task = op.task.clone().unwrap_or_default();
+    // Local mode: no remote, so nothing is pushed by GEAR or by hand.
+    let local = gear_app::config::conventions_or_default(store, project)
+        .map(|c| c.remote.is_local())
+        .unwrap_or(false);
+    let untouched = if local {
+        "no branch was moved"
+    } else {
+        "nothing was pushed"
+    };
     if task.is_empty() {
         return tell_captain(
             store,
             project,
             None,
-            &format!("merge failed: {reason}\nnothing was pushed"),
+            &format!("merge failed: {reason}\n{untouched}"),
             now,
         );
     }
     let mut body = format!(
-        "merge of {task} failed: {reason}\nnothing was pushed\n\
+        "merge of {task} failed: {reason}\n{untouched}\n\
          to retry it: `- remerge {task}` under `# Staff` in the plan, then `gear plan apply` \
          (only while the candidate is not on the integration branch)"
     );
@@ -2088,8 +2097,9 @@ fn tell_captain_failed(
         body.push_str(&format!(
             "\na conflict fails again on a plain remerge. Either send it back: a fail verdict \
              on {task} with `rework=\"merge the integration branch and resolve the conflict\"`; \
-             or merge the candidate into the integration branch by hand, push, and then \
-             `- remerge {task}` records it as merged"
+             or merge the candidate into the integration branch by hand{push}, and then \
+             `- remerge {task}` records it as merged",
+            push = if local { "" } else { ", push" },
         ));
     }
     store.write(|tx| {
