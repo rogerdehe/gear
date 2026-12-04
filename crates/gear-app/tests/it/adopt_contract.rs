@@ -300,3 +300,41 @@ fn a_page_built_before_the_hand_in_adopts_after_a_refused_hand_in() {
     let a = s.read(|tx| tx.get_attempt("p", "T-1", 1)).unwrap().unwrap();
     assert_eq!(a.state, AttemptState::Submitted);
 }
+
+/// spider M1.1: a lane holding another open attempt that sorts first (here
+/// `T-0`, parked on a wait) is shown the attempt whose contract changed, so its
+/// `gear` adopts the update; before, the page showed the first attempt by task
+/// id and never adopted the update, and the lane's block and result were
+/// refused.
+#[test]
+fn the_page_shows_the_attempt_with_an_update_among_several() {
+    let mut s = world();
+    s.write(|tx| {
+        let mut other = tx.get_task("p", "T-1")?.unwrap();
+        other.id = "T-0".into();
+        other.rank = 2;
+        tx.insert_task(&other)?;
+        let mut contract = tx.get_contract("p", "T-1", 1)?.unwrap();
+        contract.task = "T-0".into();
+        tx.insert_contract(&contract)?;
+        start_attempt(tx, "p", "T-0", "p:heat", 1, NOW - 100)?;
+        on_delivery_confirmed(tx, "p", "T-0", 1, NOW - 100)?;
+        tx.set_task_wait("p", "T-0", "T-9", "merged")?;
+        start_attempt(tx, "p", "T-1", "p:heat", 1, NOW)?;
+        on_delivery_confirmed(tx, "p", "T-1", 1, NOW)
+    })
+    .unwrap();
+    bump(&mut s, "r1").unwrap();
+    let (env, fp) = lane();
+    let page = home::build(&mut s, &env, Some(&fp), NOW + 20).unwrap();
+    assert_eq!(
+        page.view.shown_task.as_deref(),
+        Some("T-1"),
+        "{}",
+        page.text
+    );
+    assert_eq!(page.view.shown_contract, Some(2));
+    home::record_view(&mut s, &page.view).unwrap();
+    let a = s.read(|tx| tx.get_attempt("p", "T-1", 1)).unwrap().unwrap();
+    assert_eq!((a.adopted_version, a.pending_update), (2, None));
+}
