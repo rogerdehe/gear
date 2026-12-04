@@ -67,7 +67,8 @@ use gear_app::config::{ProjectConfig, Repo};
 use gear_app::origin::Origin;
 use gear_herdr::{HerdrAct, Outcome};
 use gear_model::{
-    ErrorCode, GearError, GearResult, MsgKind, MsgState, OpKind, OpState, TaskState, Ts,
+    AttemptState, ErrorCode, GearError, GearResult, MsgKind, MsgState, OpKind, OpState, TaskState,
+    Ts,
 };
 use gear_store::{AttemptStep, NewMessage, NewOp, OpRow, Store};
 
@@ -2103,6 +2104,30 @@ fn tell_captain_failed(
             push = if local { "" } else { ", push" },
             publish = if local { "commit" } else { "push" },
         ));
+    }
+    // Any other failure (a red gate, a fix pushed after the hand-in) is work
+    // for the lane: a plain remerge only retries the reviewed candidate. The
+    // way back is the fail verdict that reopens the passed attempt's task
+    // (T-90), which the item names with its real values (spider T-44: the
+    // captain found no path and re-landed the branch as a new task).
+    if !reason.contains("conflict") {
+        let accepted = store.read(|tx| {
+            Ok(tx
+                .attempts_of_task(project, &task)?
+                .into_iter()
+                .rev()
+                .find(|attempt| attempt.state == AttemptState::Accepted))
+        })?;
+        if let Some(attempt) = accepted {
+            body.push_str(&format!(
+                "\nif the fix is the lane's (a red gate, or a commit pushed after the hand-in), send it back as a rework: \
+                 `- {task} attempt={n} contract={contract} candidate={candidate} fail rework=\"<the fix>\"` under `# Verdicts`. \
+                 The attempt stays accepted, the task goes to the head of its lane's queue, and the fix is handed in and reviewed as a new attempt",
+                n = attempt.n,
+                contract = attempt.adopted_version,
+                candidate = attempt.candidate.as_deref().unwrap_or("<candidate>"),
+            ));
+        }
     }
     store.write(|tx| {
         let captain = tx.captain_of(project)?.ok_or_else(|| {
@@ -10810,6 +10835,15 @@ mod tests {
             .filter(|m| m.state == MsgState::Open)
             .collect();
         assert!(!open[0].body.contains("by hand"), "{}", open[0].body);
+        // spider T-44: a red gate is the lane's fix, and the item names the
+        // fail verdict that reopens the passed attempt's task.
+        assert!(
+            open[0]
+                .body
+                .contains("- T-5 attempt=1 contract=1 candidate=abc1234 fail rework="),
+            "{}",
+            open[0].body
+        );
     }
 
     /// T-566: a merge worktree that cannot be used rings once, not once per
