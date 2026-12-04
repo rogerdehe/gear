@@ -5966,7 +5966,7 @@ fn reports_only(paths: &[String], voyage_dir: &str, project: &str) -> bool {
 /// Is `path` under the project's voyage folder, with `{milestone}` matching any
 /// one folder? The templates GEAR validates name `{milestone}`, so a template
 /// without it is no voyage folder at all.
-fn is_under_voyage(path: &str, voyage_dir: &str, project: &str) -> bool {
+pub(crate) fn is_under_voyage(path: &str, voyage_dir: &str, project: &str) -> bool {
     let template = voyage_dir.replace("{project}", project);
     let Some(at) = template.find("{milestone}") else {
         return false;
