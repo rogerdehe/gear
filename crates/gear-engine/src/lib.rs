@@ -60,6 +60,7 @@ pub mod standby;
 pub mod start;
 pub mod switch;
 pub mod tailed;
+pub mod task_overrun;
 pub mod trust;
 pub mod waits;
 
