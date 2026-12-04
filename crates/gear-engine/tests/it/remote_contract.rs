@@ -325,7 +325,7 @@ fn the_engine_fetches_merges_and_pushes_through_the_projects_remote() {
     let config = repo.config();
     assert_eq!(
         gear_app::config::parse(&config).unwrap().conventions.remote,
-        "upstream",
+        gear_app::origin::Origin::Remote("upstream".into()),
         "the fixture's config names its remote"
     );
     let mut store = world(&config);

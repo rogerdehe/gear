@@ -15,6 +15,7 @@
 //! The lane is never blocked: the reviewer is a seat of its own.
 
 use gear_app::config::{ModelEntry, ProjectConfig, Repo};
+use gear_app::origin::Origin;
 use gear_herdr::{HerdrAct, Outcome, Profile};
 use gear_model::state::require_transition;
 use gear_model::{
@@ -911,7 +912,7 @@ fn rework_section(
     task: &str,
     attempt: i64,
     candidate: &str,
-    remote: &str,
+    remote: &Origin,
 ) -> GearResult<String> {
     if attempt < 2 {
         return Ok(String::new());
@@ -934,9 +935,10 @@ fn rework_section(
     // T-480: the rework's review is the continuation of the review of attempt
     // n-1. The delta between the two candidates is the change to judge first;
     // the whole change is still named below.
+    let fetch = fetch_and(remote);
     let delta = match previous {
         Some(previous) => format!(
-            "The change to judge first: `git fetch {remote} && git diff {previous}..{candidate}` (two dots: what attempt {attempt} changed since attempt {})\n",
+            "The change to judge first: `{fetch}git diff {previous}..{candidate}` (two dots: what attempt {attempt} changed since attempt {})\n",
             attempt - 1
         ),
         None => String::new(),
@@ -1019,7 +1021,7 @@ fn job_packet(
          reading: `pwd` must be the worktree, `git rev-parse --abbrev-ref HEAD` must be the \
          branch, and `git rev-parse HEAD` must be the candidate.\n\
          Run `gear` first (it records that you got this). Read the contract below and the diff \
-         from {remote}/{integration}. Answer one question: is this work going the way the \
+         from {base}. Answer one question: is this work going the way the \
          contract asks (right files, right approach, contract read correctly)? Do not judge what \
          is not built yet; no line-level remarks; no build, no tests; at most 10 minutes. Hand in \
          only this command: gear send --kind result --task {task} --attempt {attempt} --direction \
@@ -1033,8 +1035,7 @@ fn job_packet(
         candidate = task.candidate,
         branch = branch,
         worktree = worktree,
-        remote = config.conventions.remote,
-        integration = repo.integration,
+        base = config.conventions.remote.short(&repo.integration),
         rework = rework,
         version = version,
         goal = goal,
@@ -1087,7 +1088,7 @@ fn stage_packet(
          worktree, `git rev-parse --abbrev-ref HEAD` must be the branch, and `git rev-parse \
          HEAD` must be the candidate.\n\
          Run `gear` first (it records that you got this). No build, no tests; at most 10 \
-         minutes. Read the diff from {remote}/{integration}. Hand in only this command: gear \
+         minutes. Read the diff from {base}. Hand in only this command: gear \
          send --kind result --task {task} --attempt {attempt} --direction \"<what you found; \
          write `ok` first when nothing is misread>.\" The result is recorded on the member as \
          a direction result and is never a verdict.",
@@ -1098,8 +1099,7 @@ fn stage_packet(
         candidate = task.candidate,
         branch = branch,
         worktree = worktree,
-        remote = config.conventions.remote,
-        integration = repo.integration,
+        base = config.conventions.remote.short(&repo.integration),
     ))
 }
 
@@ -1275,11 +1275,11 @@ fn finish_direction_results(
             let _ = review_git(git, &worktree, &["checkout", "--detach"]);
             let _ = review_git(git, &worktree, &["branch", "-D", &branch]);
         }
-        cfg.remote.delete(
-            std::path::Path::new(&repo_path),
-            &config.conventions.remote,
-            &branch,
-        );
+        // Local mode: the local branch went with `branch -D` above.
+        if let Some(remote) = config.conventions.remote.name() {
+            cfg.remote
+                .delete(std::path::Path::new(&repo_path), remote, &branch);
+        }
     }
     Ok(())
 }
@@ -1370,11 +1370,7 @@ fn start_direction_checks(
             let Ok(base) = review_git(
                 cfg.review_git.as_ref(),
                 &repo.path,
-                &[
-                    "merge-base",
-                    &format!("{remote}/{}", repo.integration),
-                    &sha,
-                ],
+                &["merge-base", &remote.short(&repo.integration), &sha],
             ) else {
                 continue;
             };
@@ -2317,9 +2313,14 @@ fn free_seat(
                 seats.push(seat);
             }
         }
+        // A warm start cut short (its agent was not up yet when a hand-in
+        // came, and a waiting hand-in stops the warm starts) is free too: the
+        // job carries the start on (toylocal M2: the seat stayed `Starting`
+        // with no task and held the only slot, so no review ever started).
         let available = |seat: &&SeatRow| {
             seat.role == SeatRole::Temp
-                && matches!(seat.state, SeatState::Standby | SeatState::Released)
+                && (matches!(seat.state, SeatState::Standby | SeatState::Released)
+                    || (seat.state == SeatState::Starting && seat.task_id.is_none()))
                 && seat.name.starts_with("review-")
         };
         let mut ordered: Vec<SeatRow> = Vec::new();
@@ -2350,7 +2351,7 @@ fn free_seat(
         for seat in seats
             .iter()
             .filter(available)
-            .filter(|seat| seat.state == SeatState::Released)
+            .filter(|seat| matches!(seat.state, SeatState::Starting | SeatState::Released))
         {
             if !ordered.iter().any(|seen| seen.id == seat.id) {
                 ordered.push(seat.clone());
@@ -2566,7 +2567,7 @@ pub(crate) fn repo_tips<'a>(
     tips: &'a mut RepoTips,
     cfg: &EngineCfg,
     repo: &str,
-    remote: &str,
+    remote: &gear_app::origin::Origin,
 ) -> &'a std::collections::HashMap<String, (String, Ts)> {
     tips.entry(repo.to_string())
         .or_insert_with(|| branch_tips(cfg, repo, remote))
@@ -2574,26 +2575,27 @@ pub(crate) fn repo_tips<'a>(
 
 /// The tip of every remote branch of `repo`, in one `git for-each-ref` per
 /// repository and tick (T-386): the sha and the commit time of
-/// `refs/remotes/<remote>/<branch>`, keyed by `<branch>`. It replaces the
-/// `rev-parse` per started attempt and the `git log -1` per lane.
+/// `refs/remotes/<remote>/<branch>` (`refs/heads/<branch>` in local mode),
+/// keyed by `<branch>`. It replaces the `rev-parse` per started attempt and
+/// the `git log -1` per lane.
 ///
 /// A read that fails is an empty map: a caller keeps its behaviour on a branch
 /// it cannot read.
 pub(crate) fn branch_tips(
     cfg: &EngineCfg,
     repo: &str,
-    remote: &str,
+    remote: &gear_app::origin::Origin,
 ) -> std::collections::HashMap<String, (String, Ts)> {
     let mut tips = std::collections::HashMap::new();
     let format = "--format=%(refname:short) %(objectname) %(committerdate:unix)";
     let Ok(listing) = review_git(
         cfg.review_git.as_ref(),
         repo,
-        &["for-each-ref", format, &format!("refs/remotes/{remote}/")],
+        &["for-each-ref", format, &remote.ref_prefix()],
     ) else {
         return tips;
     };
-    let prefix = format!("{remote}/");
+    let prefix = remote.short("");
     for line in listing.lines() {
         let mut fields = line.split_whitespace();
         let (Some(name), Some(sha), Some(at)) = (fields.next(), fields.next(), fields.next())
@@ -2601,8 +2603,8 @@ pub(crate) fn branch_tips(
             continue;
         };
         let Ok(at) = at.parse::<Ts>() else { continue };
-        // `refname:short` names a remote branch as `<remote>/<branch>`; the
-        // callers name the branch alone.
+        // `refname:short` names a remote branch as `<remote>/<branch>` (a
+        // local one as `<branch>`); the callers name the branch alone.
         let Some(branch) = name.strip_prefix(prefix.as_str()) else {
             continue;
         };
@@ -2671,7 +2673,7 @@ fn prepare_review_tree(
     project: &str,
     repo: &str,
     path: &str,
-    remote: &str,
+    remote: &Origin,
     branch: &str,
     task: &ReviewTask,
     direction: bool,
@@ -2752,7 +2754,10 @@ fn prepare_review_tree(
         stash_review_tree(git, store, project, holder, &task.task, task.attempt, now)?;
         review_git(git, holder, &["checkout", "--detach"]).map_err(git_error)?;
     }
-    review_git(git, path, &["fetch", remote]).map_err(git_error)?;
+    // Local mode: the candidate is a commit of this repository already.
+    if let Some(remote) = remote.name() {
+        review_git(git, path, &["fetch", remote]).map_err(git_error)?;
+    }
     review_git(
         git,
         path,
@@ -2776,7 +2781,7 @@ fn prepare_seat_tree(
     seat: &SeatRow,
     repo: &str,
     path: &str,
-    remote: &str,
+    remote: &Origin,
     branch: &str,
     task: &ReviewTask,
     direction: bool,
@@ -5109,7 +5114,7 @@ fn review_packet(
     done: &str,
     bar: &str,
     candidate: &str,
-    remote: &str,
+    remote: &Origin,
     integration: &str,
     audit: bool,
     branch: &str,
@@ -5120,6 +5125,26 @@ fn review_packet(
     rework: &str,
     feature: &str,
 ) -> String {
+    // Where the review commit goes. In local mode (no remote) it stays on the
+    // review's own branch, a local branch the merge takes with the candidate:
+    // the task branch is checked out in the lane's worktree, and nothing is
+    // pushed.
+    let write = match remote.name() {
+        Some(remote) => format!(
+            "Write the review in your worktree at the path your project uses for reviews, commit it \
+             on `{branch}` with the message `{commit}` (replace `{{what}}` with what the commit does) \
+             and push it with exactly `git push {remote} HEAD:refs/heads/{task_branch}` (the review \
+             commit goes onto the task branch, which is what merges; GEAR refuses the verdict until \
+             `{remote}/{task_branch}` holds your commit). If that push is refused because the lane \
+             pushed meanwhile, `git pull --no-rebase {remote} {task_branch}` (a merge, never a \
+             rebase), then push again."
+        ),
+        None => format!(
+            "Write the review in your worktree at the path your project uses for reviews and commit it \
+             on `{branch}` with the message `{commit}` (replace `{{what}}` with what the commit does). \
+             There is no remote: nothing is pushed, and the merge takes `{branch}` with the candidate."
+        ),
+    };
     // T-505: the change-review instruction, or — for a voyage audit — what the
     // audit checks instead: there is no diff, and every gap it finds is a
     // finding.
@@ -5132,8 +5157,10 @@ fn review_packet(
         )
     } else {
         format!(
-            "Diff to review: `git fetch {remote} && git diff {remote}/{integration}...{candidate}` \
-             (three dots: the change since the merge base)"
+            "Diff to review: `{fetch}git diff {base}...{candidate}` \
+             (three dots: the change since the merge base)",
+            fetch = fetch_and(remote),
+            base = remote.short(integration),
         )
     };
     // T-282: the task's contract moved past the one this hand-in was made
@@ -5162,13 +5189,7 @@ fn review_packet(
          Rules: `gear --skill review` — the mechanical acceptance you run yourself, \
          the findings with their severity, the review template and the verdict rule.\n\
          \n\
-         Write the review in your worktree at the path your project uses for reviews, commit it \
-         on `{branch}` with the message `{commit}` (replace `{{what}}` with what the commit does) \
-         and push it with exactly `git push {remote} HEAD:refs/heads/{task_branch}` (the review \
-         commit goes onto the task branch, which is what merges; GEAR refuses the verdict until \
-         `{remote}/{task_branch}` holds your commit). If that push is refused because the lane \
-         pushed meanwhile, `git pull --no-rebase {remote} {task_branch}` (a merge, never a \
-         rebase), then push again.\n\
+         {write}\n\
          \n\
          Every finding is either blocking or logged: a blocking finding names the part of the \
          done-sentence or the bar it breaks. Fail only for a failed mechanical fact, a P0, or a \
@@ -5186,6 +5207,15 @@ fn review_packet(
          A `fail` becomes the writer's rework: write every finding so the writer can act on it \
          without asking."
     )
+}
+
+/// The fetch a diff command starts with: `git fetch <remote> && `, nothing in
+/// local mode (every commit is in the one repository).
+fn fetch_and(remote: &Origin) -> String {
+    match remote.name() {
+        Some(remote) => format!("git fetch {remote} && "),
+        None => String::new(),
+    }
 }
 
 /// The key that remembers that the captain was told that the review of a
@@ -5349,8 +5379,12 @@ fn reviewer_free_for_a_hand_in(tx: &Tx<'_>, project: &str, quota: i64) -> GearRe
             .get_meta(&pending_review_key(&seat.id))?
             .is_some_and(|value| !value.is_empty());
         if occupies_quota(seat.state) || seat.state == SeatState::Unknown {
-            // A warm seat with no job of its own takes this hand-in.
-            if !in_flight && seat.state == SeatState::Standby {
+            // A warm seat with no job of its own takes this hand-in, a warm
+            // start cut short too.
+            if !in_flight
+                && (seat.state == SeatState::Standby
+                    || (seat.state == SeatState::Starting && seat.task_id.is_none()))
+            {
                 return Ok(true);
             }
             occupying += 1;
@@ -5923,6 +5957,39 @@ review = [{ model = "gpt-6.1-sol", cli = "codex", args = ["-c", "model_reasoning
 
     /// v0.4.8: a hand-in in a project without `[temps]` reaches the captain —
     /// once per attempt, on the thread `verdict:<task>:<attempt>`.
+    /// Local mode: the review packet names no remote. The diff is read from
+    /// the local integration branch, and the review commit stays on the
+    /// review's own branch: nothing to fetch, nothing to push.
+    #[test]
+    fn a_local_mode_review_packet_names_no_remote_and_no_push() {
+        let packet = review_packet(
+            "T-1",
+            1,
+            1,
+            1,
+            "goal",
+            "accept",
+            "done",
+            "bar",
+            "abc123",
+            &Origin::Local,
+            "dev",
+            false,
+            "review/t1",
+            "heat/t1",
+            "review(T-1): {what}",
+            "/wt",
+            "",
+            "",
+            "",
+        );
+        assert!(packet.contains("`git diff dev...abc123`"), "{packet}");
+        assert!(packet.contains("commit it on `review/t1`"), "{packet}");
+        for word in ["origin", "fetch", "pull", "git push"] {
+            assert!(!packet.contains(word), "{word:?} in {packet}");
+        }
+    }
+
     #[test]
     fn a_hand_in_without_reviewers_tells_the_captain_once_per_attempt() {
         let mut store = world(CONFIG_NO_REVIEWERS);
@@ -7154,7 +7221,7 @@ review = [{ model = "gpt-6.1-sol", cli = "codex", args = ["-c", "model_reasoning
         std::fs::write(work.join("one"), "two").unwrap();
         sh(&work, "git checkout -q -b heat/t1 && git add -A && git -c user.name=a -c user.email=a@b commit -qm two");
         publish(&work, "heat/t1");
-        let tips = branch_tips(&cfg(), work.to_str().unwrap(), "origin");
+        let tips = branch_tips(&cfg(), work.to_str().unwrap(), &Origin::default());
         for branch in ["dev", "heat/t1"] {
             let sha = sh(
                 &work,
@@ -8968,7 +9035,7 @@ review = [{ model = "gpt-6.1-sol", cli = "codex", args = ["-c", "model_reasoning
             &seat,
             "/repo",
             "/fake-review-worktree",
-            "origin",
+            &Origin::default(),
             "direction/t-1",
             &task,
             true,
@@ -8982,7 +9049,7 @@ review = [{ model = "gpt-6.1-sol", cli = "codex", args = ["-c", "model_reasoning
             &seat,
             "/repo",
             "/fake-review-worktree",
-            "origin",
+            &Origin::default(),
             "review/t1",
             &task,
             false,
@@ -9065,7 +9132,7 @@ review = [{ model = "gpt-6.1-sol", cli = "codex", args = ["-c", "model_reasoning
             "p",
             work.to_str().unwrap(),
             new.to_str().unwrap(),
-            "origin",
+            &Origin::default(),
             "review/t1",
             &task,
             false,
@@ -9081,7 +9148,7 @@ review = [{ model = "gpt-6.1-sol", cli = "codex", args = ["-c", "model_reasoning
             "p",
             work.to_str().unwrap(),
             new.to_str().unwrap(),
-            "origin",
+            &Origin::default(),
             "review/t1",
             &task,
             false,
@@ -9159,7 +9226,7 @@ review = [{ model = "gpt-6.1-sol", cli = "codex", args = ["-c", "model_reasoning
             "p",
             work.to_str().unwrap(),
             seat.to_str().unwrap(),
-            "origin",
+            &Origin::default(),
             "review/t1",
             &task,
             false,
@@ -9239,7 +9306,7 @@ review = [{ model = "gpt-6.1-sol", cli = "codex", args = ["-c", "model_reasoning
             &seat_row,
             work.to_str().unwrap(),
             seat.to_str().unwrap(),
-            "origin",
+            &Origin::default(),
             "review/t1",
             &task,
             false,
@@ -9286,7 +9353,7 @@ review = [{ model = "gpt-6.1-sol", cli = "codex", args = ["-c", "model_reasoning
             "p",
             path,
             path,
-            "origin",
+            &Origin::default(),
             "review/t1",
             &task,
             false,
@@ -9368,7 +9435,7 @@ review = [{ model = "gpt-6.1-sol", cli = "codex", args = ["-c", "model_reasoning
             "p",
             work.to_str().unwrap(),
             seat.to_str().unwrap(),
-            "origin",
+            &Origin::default(),
             "review/t1",
             &task,
             false,
@@ -9398,6 +9465,40 @@ review = [{ model = "gpt-6.1-sol", cli = "codex", args = ["-c", "model_reasoning
             "commit"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// toylocal M2: a warm start cut short (`Starting`, no task) is free for
+    /// a hand-in: the job carries the start on. Before, the seat held the only
+    /// slot and no job took it, so no review ever started.
+    #[test]
+    fn a_warm_start_cut_short_is_free_for_a_hand_in() {
+        let mut store = world(CONFIG);
+        let mut herdr = FakeHerdr::new();
+        store
+            .write(|tx| {
+                testing::seed_active_seat(
+                    tx,
+                    "p",
+                    "review-1",
+                    SeatRole::Temp,
+                    "w9:p1",
+                    "codex",
+                    T0,
+                )?;
+                tx.set_seat_state("p:review-1", SeatState::Starting, None, T0)?;
+                tx.clear_seat_task("p:review-1")
+            })
+            .unwrap();
+        assert_eq!(
+            free_seat(&mut store, &mut herdr, "p", "T-1", "codex")
+                .unwrap()
+                .map(|seat| seat.id)
+                .as_deref(),
+            Some("p:review-1")
+        );
+        assert!(store
+            .read(|tx| reviewer_free_for_a_hand_in(tx, "p", 1))
+            .unwrap());
     }
 
     #[test]

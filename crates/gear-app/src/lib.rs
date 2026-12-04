@@ -26,6 +26,7 @@ pub mod home;
 pub mod identity;
 pub mod kickoff;
 pub mod mail;
+pub mod origin;
 pub mod plan;
 pub mod queue;
 pub mod review;

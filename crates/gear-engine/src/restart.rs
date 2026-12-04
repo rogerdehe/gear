@@ -605,7 +605,12 @@ fn stop(
             crate::handover::write_document(cfg, facts, false)?;
             plan.handover_doc = Some(facts.doc.clone());
         }
-        let text = wrap_up_text(plan, facts.as_ref());
+        // Local mode: nothing is pushed, the outgoing agent only commits.
+        let local = store
+            .read(|tx| Ok(crate::dispatch::conventions(tx, &seat.project)))?
+            .remote
+            .is_local();
+        let text = wrap_up_text(plan, facts.as_ref(), local);
         if let Some(name) = crate::names::live_name(herdr, &pane) {
             let _ = herdr.prompt(&name, &text);
         }
@@ -816,7 +821,7 @@ fn finish_handover(
 
 /// What an at-once switch tells the outgoing agent: wrap up, commit and push,
 /// write its part of the handover, then stop (T-465).
-fn wrap_up_text(plan: &Plan, facts: Option<&crate::handover::Facts>) -> String {
+fn wrap_up_text(plan: &Plan, facts: Option<&crate::handover::Facts>, local: bool) -> String {
     let grace = if plan.grace_s > 0 {
         format!("{} minutes", plan.grace_s / 60)
     } else {
@@ -829,8 +834,9 @@ fn wrap_up_text(plan: &Plan, facts: Option<&crate::handover::Facts>) -> String {
         ),
         None => String::new(),
     };
+    let save = if local { "Commit" } else { "Commit and push" };
     format!(
-        "Wrap up and commit now: the engine switches your agent to {} ({}). Commit and push the work on your branch.{document} Then stop: the engine exits this agent in {grace} whether or not you handed in, and the next agent takes over your work.",
+        "Wrap up and commit now: the engine switches your agent to {} ({}). {save} the work on your branch.{document} Then stop: the engine exits this agent in {grace} whether or not you handed in, and the next agent takes over your work.",
         plan.cli, plan.model
     )
 }

@@ -141,6 +141,7 @@ fn reply_args(ids: &[String], request_id: &str) -> ReplyArgs {
         wait_on: None,
         wait_until: None,
         downgrade: false,
+        false_alarm: false,
         request_id: request_id.into(),
     }
 }

@@ -110,12 +110,15 @@ fn hand_in(
     // fetched now, because an audit checks the branch as it stands.
     let repo = config.repo_of_task(&row);
     let remote = config.conventions.remote.clone();
-    let fetched = review_git(cfg.review_git.as_ref(), &repo.path, &["fetch", &remote]);
-    if let Err(error) = fetched {
-        return Err(GearError::new(
-            ErrorCode::BadFormat,
-            format!("fetch {remote} in {}: {error}", repo.path),
-        ));
+    // Local mode: the local integration branch is current, nothing to fetch.
+    if let Some(name) = remote.name() {
+        let fetched = review_git(cfg.review_git.as_ref(), &repo.path, &["fetch", name]);
+        if let Err(error) = fetched {
+            return Err(GearError::new(
+                ErrorCode::BadFormat,
+                format!("fetch {name} in {}: {error}", repo.path),
+            ));
+        }
     }
     let candidate = repo_tips(tips, cfg, &repo.path, &remote)
         .get(&repo.integration)
@@ -124,8 +127,9 @@ fn hand_in(
         return Err(GearError::new(
             ErrorCode::BadFormat,
             format!(
-                "{remote}/{} cannot be read in {}, so the audit has no candidate",
-                repo.integration, repo.path
+                "{} cannot be read in {}, so the audit has no candidate",
+                remote.short(&repo.integration),
+                repo.path
             ),
         ));
     };

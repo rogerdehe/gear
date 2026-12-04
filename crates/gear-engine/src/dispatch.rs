@@ -4,6 +4,7 @@
 
 use crate::delivery::FailedDelivery;
 use crate::observe::SeatObs;
+use gear_app::origin::Origin;
 use gear_herdr::ScreenFlag;
 use gear_model::GearResult;
 use gear_model::{AttemptState, MsgKind, MsgState, OpKind, SeatRole, SeatState, TaskState, Ts};
@@ -287,16 +288,25 @@ pub fn continue_text(task: &str, version: i64, packet: &str) -> String {
 /// lane's worktree may still be on the branch of its previous task, so the
 /// rework says how to get onto it (T-554, hull F-312: a rework was committed on
 /// the branch of the task before).
+///
+/// In local mode (no remote) the review stays on the review's own branch and
+/// there is nothing to pull: the rework only switches to the branch.
 pub fn assign_text(
     task: &str,
     attempt: i64,
     version: i64,
     branch: &str,
-    remote: &str,
+    origin: &Origin,
     packet: &str,
 ) -> String {
+    let pull = match origin.name() {
+        Some(remote) => {
+            format!(", then git pull --no-rebase {remote} {branch}: the review is committed on it")
+        }
+        None => String::new(),
+    };
     format!(
-        "Rework {task} attempt {attempt} (contract v{version}): the review failed your last attempt; what to fix is the Rework section at the top of your task packet. Branch: {branch}. Before you change anything: git switch {branch} (your worktree may still be on the branch of the task you did last), then git pull --no-rebase {remote} {branch}: the review is committed on it. Run `gear` first (it records that you got this). Task packet: {packet}. Read it before starting; report with gear send. After your result, end your turn: the next task comes when you are idle."
+        "Rework {task} attempt {attempt} (contract v{version}): the review failed your last attempt; what to fix is the Rework section at the top of your task packet. Branch: {branch}. Before you change anything: git switch {branch} (your worktree may still be on the branch of the task you did last){pull}. Run `gear` first (it records that you got this). Task packet: {packet}. Read it before starting; report with gear send. After your result, end your turn: the next task comes when you are idle."
     )
 }
 
@@ -314,15 +324,23 @@ pub fn assign_text(
 /// <branch>: the review is committed on it. Continue from what you pushed on
 /// <branch> (in your worktree); merge <remote>/<integration> into it first.
 /// Run `gear` first (…). …`
+///
+/// In local mode (no remote) nothing is pulled: the work is on the local
+/// branch, and the integration branch is merged by its own name.
 pub fn resume_text(
     task: &str,
     attempt: i64,
     version: i64,
     branch: &str,
-    remote: &str,
+    origin: &Origin,
     integration: &str,
     packet: &str,
 ) -> String {
+    let Some(remote) = origin.name() else {
+        return format!(
+            "Resume {task} attempt {attempt} (contract v{version}): it was set aside for more urgent work, not failed: there is no Rework section. Branch: {branch}. Before you change anything: git switch {branch} (your worktree may still be on the branch of the task you did last). Continue from what you committed on {branch}; merge {integration} into it first. Run `gear` first (it records that you got this). Task packet: {packet}. Read it before starting; report with gear send. After your result, end your turn: the next task comes when you are idle."
+        );
+    };
     format!(
         "Resume {task} attempt {attempt} (contract v{version}): it was set aside for more urgent work, not failed: there is no Rework section. Branch: {branch}. Before you change anything: git switch {branch} (your worktree may still be on the branch of the task you did last), then git pull --no-rebase {remote} {branch}: the review is committed on it. Continue from what you pushed on {branch} (in your worktree); merge {remote}/{integration} into it first. Run `gear` first (it records that you got this). Task packet: {packet}. Read it before starting; report with gear send. After your result, end your turn: the next task comes when you are idle."
     )
@@ -337,14 +355,22 @@ pub fn resume_text(
 ///
 /// The remote is the project's `[conventions].remote` (T-262): a team that
 /// calls it `upstream` reads its branches from there.
+///
+/// In local mode (no remote) the branch starts from the local integration
+/// branch, and nothing is fetched.
 pub fn first_attempt_text(
     task: &str,
     version: i64,
     branch: &str,
-    remote: &str,
+    origin: &Origin,
     integration: &str,
     packet: &str,
 ) -> String {
+    let Some(remote) = origin.name() else {
+        return format!(
+            "New task {task} (contract v{version}). Branch: {branch}. Before you read any repository file, start it from the integration branch: git switch -c {branch} {integration} (if it exists already: git switch {branch}). Commit your work to {branch}; there is no remote, so nothing is pushed. Run `gear` first (it records that you got this). Task packet: {packet}. Read it before starting; report with gear send. After your result, end your turn: the next task comes when you are idle."
+        );
+    };
     format!(
         "New task {task} (contract v{version}). Branch: {branch}. Before you read any repository file, start it from the integration branch: git fetch {remote} && git switch -c {branch} {remote}/{integration} (if it exists already: git switch {branch}). Run `gear` first (it records that you got this). Task packet: {packet}. Read it before starting; report with gear send. After your result, end your turn: the next task comes when you are idle."
     )
@@ -745,7 +771,22 @@ fn ensure_base_branch(
         return Ok(true);
     };
     let dir = std::path::Path::new(&repo);
-    match git_stdout(dir, &["ls-remote", "--heads", &remote, &base]) {
+    // Local mode: the base branch is a local branch, made from the local
+    // integration branch when it is not there yet.
+    let Some(remote) = remote.name() else {
+        if Origin::Local.tip(dir, &base).is_some() {
+            return Ok(true);
+        }
+        let integration_ref = Origin::Local.branch_ref(&integration);
+        return match gear_app::origin::move_branch(dir, &base, &integration_ref) {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                tell_captain_base(store, project, seat, task, &base, &error, now)?;
+                Ok(false)
+            }
+        };
+    };
+    match git_stdout(dir, &["ls-remote", "--heads", remote, &base]) {
         Ok(heads) if !heads.is_empty() => return Ok(true),
         Ok(_) => {}
         Err(error) => {
@@ -754,8 +795,8 @@ fn ensure_base_branch(
         }
     }
     let source = format!("{remote}/{integration}:refs/heads/{base}");
-    let created = git_stdout(dir, &["fetch", &remote, &integration])
-        .and_then(|_| git_stdout(dir, &["push", &remote, &source]));
+    let created = git_stdout(dir, &["fetch", remote, &integration])
+        .and_then(|_| git_stdout(dir, &["push", remote, &source]));
     match created {
         Ok(_) => Ok(true),
         Err(error) => {
@@ -880,7 +921,7 @@ fn porcelain_path(line: &str) -> Option<String> {
 
 /// The sentence a first packet gets when its worktree still holds earlier
 /// uncommitted work (T-291), or None when the record is not for this task.
-fn dirty_home_notice(value: &str, task: &str, branch: &str) -> Option<String> {
+fn dirty_home_notice(value: &str, task: &str, branch: &str, origin: &Origin) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(value).ok()?;
     if value["task"].as_str() != Some(task) {
         return None;
@@ -892,8 +933,13 @@ fn dirty_home_notice(value: &str, task: &str, branch: &str) -> Option<String> {
         .filter_map(|path| path.as_str())
         .collect::<Vec<_>>()
         .join(", ");
+    let push = if origin.is_local() {
+        ""
+    } else {
+        " and push it"
+    };
     Some(format!(
-        " Your worktree has uncommitted changes from earlier work ({count} paths: {paths}). Before you switch: commit them as a WIP commit on the branch they belong to and push it; never `git stash` (the stash is shared by every worktree of the repository) and never carry them into {branch}."
+        " Your worktree has uncommitted changes from earlier work ({count} paths: {paths}). Before you switch: commit them as a WIP commit on the branch they belong to{push}; never `git stash` (the stash is shared by every worktree of the repository) and never carry them into {branch}."
     ))
 }
 
@@ -1197,7 +1243,9 @@ pub fn intend_dispatch(
                 // branch sentence, and the record is spent.
                 if attempt.n == 1 {
                     if let Some(value) = tx.get_meta(&dirty_home_key(&seat.id))? {
-                        if let Some(notice) = dirty_home_notice(&value, task, &branch) {
+                        if let Some(notice) =
+                            dirty_home_notice(&value, task, &branch, &conventions.remote)
+                        {
                             insert_after_branch_sentence(&mut text, &branch, &notice);
                             tx.set_meta(&dirty_home_key(&seat.id), "")?;
                         }
@@ -1759,11 +1807,11 @@ mod tests {
     #[test]
     fn the_two_packet_writings() {
         assert_eq!(
-            first_attempt_text("T-1", 1, "heat/t1", "origin", "dev", "`gear --show T-1`"),
+            first_attempt_text("T-1", 1, "heat/t1", &Origin::default(), "dev", "`gear --show T-1`"),
             "New task T-1 (contract v1). Branch: heat/t1. Before you read any repository file, start it from the integration branch: git fetch origin && git switch -c heat/t1 origin/dev (if it exists already: git switch heat/t1). Run `gear` first (it records that you got this). Task packet: `gear --show T-1`. Read it before starting; report with gear send. After your result, end your turn: the next task comes when you are idle."
         );
         assert_eq!(
-            assign_text("T-1", 2, 1, "heat/t1", "origin", "`gear --show T-1`"),
+            assign_text("T-1", 2, 1, "heat/t1", &Origin::default(), "`gear --show T-1`"),
             "Rework T-1 attempt 2 (contract v1): the review failed your last attempt; what to fix is the Rework section at the top of your task packet. Branch: heat/t1. Before you change anything: git switch heat/t1 (your worktree may still be on the branch of the task you did last), then git pull --no-rebase origin heat/t1: the review is committed on it. Run `gear` first (it records that you got this). Task packet: `gear --show T-1`. Read it before starting; report with gear send. After your result, end your turn: the next task comes when you are idle."
         );
     }
@@ -1879,13 +1927,20 @@ mod tests {
     /// did last, and a rework was once committed there by mistake.
     #[test]
     fn a_rework_and_a_resume_say_how_to_get_onto_the_branch() {
-        let rework = assign_text("T-1", 2, 1, "heat/t1", "origin", "`gear --show T-1`");
+        let rework = assign_text(
+            "T-1",
+            2,
+            1,
+            "heat/t1",
+            &Origin::default(),
+            "`gear --show T-1`",
+        );
         let resume = resume_text(
             "T-1",
             2,
             1,
             "heat/t1",
-            "origin",
+            &Origin::default(),
             "trunk",
             "`gear --show T-1`",
         );
@@ -1907,6 +1962,50 @@ mod tests {
         }
     }
 
+    /// Local mode: a packet names no remote, so a lane told to fetch, pull or
+    /// push to a remote that does not exist never has to improvise. It starts
+    /// from the local integration branch and commits.
+    #[test]
+    fn local_mode_packets_name_no_remote_and_no_push() {
+        let first = first_attempt_text(
+            "T-1",
+            1,
+            "heat/t1",
+            &Origin::Local,
+            "dev",
+            "`gear --show T-1`",
+        );
+        assert!(
+            first.contains("git switch -c heat/t1 dev (if it exists already: git switch heat/t1)"),
+            "{first}"
+        );
+        let rework = assign_text("T-1", 2, 1, "heat/t1", &Origin::Local, "`gear --show T-1`");
+        let resume = resume_text(
+            "T-1",
+            2,
+            1,
+            "heat/t1",
+            &Origin::Local,
+            "dev",
+            "`gear --show T-1`",
+        );
+        assert!(resume.contains("merge dev into it first"), "{resume}");
+        for text in [&first, &rework, &resume] {
+            assert!(text.contains("git switch"), "{text}");
+            for word in ["origin", "fetch", "pull", "git push"] {
+                assert!(!text.contains(word), "{word:?} in {text}");
+            }
+        }
+        let notice = dirty_home_notice(
+            r#"{"task":"T-1","count":1,"paths":["a.txt"]}"#,
+            "T-1",
+            "heat/t1",
+            &Origin::Local,
+        )
+        .unwrap();
+        assert!(!notice.contains("push"), "{notice}");
+    }
+
     /// The exact wording of the three packets (T-553 adds the resume).
     #[test]
     fn the_three_packet_writings() {
@@ -1916,7 +2015,7 @@ mod tests {
                 2,
                 1,
                 "heat/t1",
-                "origin",
+                &Origin::default(),
                 "trunk",
                 "`gear --show T-1`"
             ),
@@ -2088,7 +2187,14 @@ mod tests {
         assert_eq!(
             text,
             gear_store::with_seat_command(
-                &first_attempt_text("T-1", 1, "heat/t1", "origin", "trunk", "`gear --show T-1`"),
+                &first_attempt_text(
+                    "T-1",
+                    1,
+                    "heat/t1",
+                    &Origin::default(),
+                    "trunk",
+                    "`gear --show T-1`"
+                ),
                 "gear --session sess --pane w1:p2"
             )
         );
@@ -2515,7 +2621,14 @@ mod tests {
         assert_eq!(
             text,
             gear_store::with_seat_command(
-                &first_attempt_text("T-1", 1, "heat/t1", "origin", "trunk", "`gear --show T-1`"),
+                &first_attempt_text(
+                    "T-1",
+                    1,
+                    "heat/t1",
+                    &Origin::default(),
+                    "trunk",
+                    "`gear --show T-1`"
+                ),
                 "gear --session sess --pane w1:p2"
             )
         );

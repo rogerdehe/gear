@@ -326,6 +326,7 @@ fn a_day_of_two_fleets_in_different_zones_rings_once_and_settles_the_named_proje
             wait_on: None,
             wait_until: None,
             downgrade: false,
+            false_alarm: false,
             request_id: "day-reply-1".into(),
         },
         at("11:52"),

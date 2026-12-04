@@ -297,8 +297,9 @@ pub fn task_branch_of(
 /// Refuse unless `candidate` is on `<remote>/<branch>` (T-83): M2.1's T-60 was
 /// reviewed from an unpushed branch and could not be merged, and the captain
 /// fixed it by hand. The branch is fetched first, so the check is about the
-/// remote as it is now. `remote` is the project's `[conventions].remote`
-/// (T-257): `origin` unless the project names its own.
+/// remote as it is now. `origin` is the project's `[conventions].remote`
+/// (T-257): `origin` unless the project names its own; in local mode the
+/// candidate must be on the local task branch.
 /// The files a candidate changes against `base` (T-675): the non-empty lines
 /// of `git diff --name-only <base>...<candidate>`, `None` when git cannot tell
 /// (no repo, an unknown commit).
@@ -323,12 +324,35 @@ pub fn changed_files(worktree: &Path, base: &str, candidate: &str) -> Option<Vec
 
 pub fn require_pushed(
     worktree: &Path,
-    remote: &str,
+    origin: &crate::origin::Origin,
     branch: &str,
     candidate: &str,
 ) -> GearResult<()> {
     let where_ = worktree.display();
-    let reference = format!("refs/remotes/{remote}/{branch}");
+    let reference = origin.branch_ref(branch);
+    // Local mode: the task branch is a local branch of the one repository
+    // every seat works in, so it is read where it is; there is nothing to push.
+    let Some(remote) = origin.name() else {
+        let committed = Command::new("git")
+            .args(["merge-base", "--is-ancestor", candidate, &reference])
+            .current_dir(worktree)
+            .output()
+            .map_err(|error| {
+                GearError::new(
+                    ErrorCode::BadFormat,
+                    format!("cannot check {candidate} against {reference} in {where_}: {error}"),
+                )
+            })?;
+        if committed.status.success() {
+            return Ok(());
+        }
+        return Err(GearError::new(
+            ErrorCode::BadFormat,
+            format!(
+                "{candidate} is not on the branch {branch}: commit the work to {branch} before handing in"
+            ),
+        ));
+    };
     // Fetch the branch itself: a branch pushed since the lane's last fetch
     // must be seen. A fetch that fails is a refusal, never a pass: the local
     // remote-tracking ref may be stale (the branch deleted on the remote), and
@@ -561,8 +585,16 @@ pub fn added_paths(dir: &Path, release: &str, integration: &str) -> Result<Vec<S
 /// §10.7, row B03-01): the answer about a candidate must be about the remote
 /// as it is now, so the branch is fetched first — a local tracking ref may be
 /// stale.
-pub fn fetch_integration(repo_path: &str, remote: &str, integration: &str) -> GearResult<String> {
-    let reference = format!("refs/remotes/{remote}/{integration}");
+pub fn fetch_integration(
+    repo_path: &str,
+    origin: &crate::origin::Origin,
+    integration: &str,
+) -> GearResult<String> {
+    let reference = origin.branch_ref(integration);
+    // Local mode: the integration branch is here as it is now.
+    let Some(remote) = origin.name() else {
+        return Ok(reference);
+    };
     let fetched = Command::new("git")
         .args([
             "fetch",
@@ -606,7 +638,7 @@ pub fn fetch_integration(repo_path: &str, remote: &str, integration: &str) -> Ge
 /// only a candidate that contains the current tip is accepted.
 pub fn require_current_base(
     worktree: &Path,
-    remote: &str,
+    origin: &crate::origin::Origin,
     integration: &str,
     candidate: &str,
     window_min: u32,
@@ -617,34 +649,37 @@ pub fn require_current_base(
     //    lane's clone may restrict to another branch — the fetch would succeed
     //    and leave `<remote>/<integration>` stale (review F1). A remote branch
     //    that does not exist makes this fetch fail, and the hand-in is refused.
-    let reference = format!("refs/remotes/{remote}/{integration}");
-    let refspec = format!("+refs/heads/{integration}:{reference}");
-    let fetched = Command::new("git")
-        .arg("-C")
-        .arg(worktree)
-        .args(["fetch", "--quiet", remote, &refspec])
-        .output();
-    match fetched {
-        Ok(out) if out.status.success() => {}
-        Ok(out) => {
-            return Err(GearError::new(
-                ErrorCode::BadFormat,
-                format!(
-                    "cannot fetch {remote}/{integration} in {where_}, so the hand-in cannot be checked: {}",
-                    excerpt(&out.stderr)
-                ),
-            ))
-        }
-        Err(e) => {
-            return Err(GearError::new(
-                ErrorCode::BadFormat,
-                format!("cannot run git in {where_}, so the hand-in cannot be checked: {e}"),
-            ))
+    //    Local mode reads the local integration branch, which is current.
+    let reference = origin.branch_ref(integration);
+    if let Some(remote) = origin.name() {
+        let refspec = format!("+refs/heads/{integration}:{reference}");
+        let fetched = Command::new("git")
+            .arg("-C")
+            .arg(worktree)
+            .args(["fetch", "--quiet", remote, &refspec])
+            .output();
+        match fetched {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                return Err(GearError::new(
+                    ErrorCode::BadFormat,
+                    format!(
+                        "cannot fetch {remote}/{integration} in {where_}, so the hand-in cannot be checked: {}",
+                        excerpt(&out.stderr)
+                    ),
+                ))
+            }
+            Err(e) => {
+                return Err(GearError::new(
+                    ErrorCode::BadFormat,
+                    format!("cannot run git in {where_}, so the hand-in cannot be checked: {e}"),
+                ))
+            }
         }
     }
 
     // 2. the candidate must contain the refreshed integration branch.
-    let short = format!("{remote}/{integration}");
+    let short = origin.short(integration);
     let checked = Command::new("git")
         .arg("-C")
         .arg(worktree)

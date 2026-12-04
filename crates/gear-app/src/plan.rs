@@ -2691,8 +2691,12 @@ fn require_own_commits(store: &mut Store, draft: &Draft) -> GearResult<()> {
             return Err(bad(
                 line.line,
                 format!(
-                    "{}: commit {commit} is not on {remote}/{} or {remote}/{}: run the gate, push the work to {}, then record it done",
-                    line.task, repo.integration, repo.release, repo.integration
+                    "{}: commit {commit} is not on {} or {}: run the gate, {} the work to {}, then record it done",
+                    line.task,
+                    remote.short(&repo.integration),
+                    remote.short(&repo.release),
+                    if remote.is_local() { "merge" } else { "push" },
+                    repo.integration
                 ),
             ));
         }
@@ -2703,7 +2707,7 @@ fn require_own_commits(store: &mut Store, draft: &Draft) -> GearResult<()> {
 /// Whether the repository holds `candidate` as a commit, after one fetch of
 /// the remote's branches when the clone does not have it yet. A git that
 /// cannot answer counts as held, so the ancestry check still runs.
-fn object_held(repo: &str, remote: &str, candidate: &str) -> bool {
+fn object_held(repo: &str, remote: &crate::origin::Origin, candidate: &str) -> bool {
     let held = || {
         Command::new("git")
             .args(["cat-file", "-e", &format!("{candidate}^{{commit}}")])
@@ -2715,6 +2719,10 @@ fn object_held(repo: &str, remote: &str, candidate: &str) -> bool {
     if held() {
         return true;
     }
+    // Local mode has nothing to fetch: what the repository lacks, nobody has.
+    let Some(remote) = remote.name() else {
+        return false;
+    };
     let _ = Command::new("git")
         .args(["fetch", "-q", remote])
         .current_dir(repo)
@@ -2922,7 +2930,12 @@ fn on_integration(
         Some(lane) => config.repo_of_lane(lane),
         None => config.root_repo(),
     };
-    let remote = &config.conventions.remote;
+    let Some(remote) = config.conventions.remote.name() else {
+        // Local mode: the integration branch is here, as it is now.
+        let reference = config.conventions.remote.branch_ref(&repo.integration);
+        return crate::base::landed_in(std::path::Path::new(&repo.path), &reference, candidate)
+            .map_err(|error| bad(0, error));
+    };
     let reference = format!("refs/remotes/{remote}/{}", repo.integration);
     let fetched = Command::new("git")
         .args([

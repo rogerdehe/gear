@@ -133,8 +133,8 @@ struct Input {
     repo: PathBuf,
     integration: String,
     /// The project's `[conventions].remote` (T-262): the remote the scan reads
-    /// the branches from.
-    remote: String,
+    /// the branches from (the local branches in local mode).
+    remote: gear_app::origin::Origin,
     tasks: Vec<TaskIn>,
     handins: String,
 }
@@ -612,10 +612,7 @@ fn scan(input: &Input) -> Result<Findings, String> {
         .collect();
     let tips = Tips::read(&input.repo, &candidates)?;
     let local = tips.revision(&format!("refs/heads/{}", input.integration));
-    let remote = tips.revision(&format!(
-        "refs/remotes/{}/{}",
-        input.remote, input.integration
-    ));
+    let remote = tips.revision(&input.remote.branch_ref(&input.integration));
     // Use the containing tip when one is ahead; the remote is authoritative
     // when the local integration ref diverged. No network operation is needed.
     let integration = match (local, remote) {
@@ -647,7 +644,7 @@ fn scan(input: &Input) -> Result<Findings, String> {
             // (M6.3: T-604 was paired with T-603, whose merge it held). A
             // branch neither names is the integration branch it will be cut
             // from: a feature's branch starts life there (T-580).
-            tips.revision(&format!("refs/remotes/{}/{base}", input.remote))
+            tips.revision(&input.remote.branch_ref(base))
                 .or_else(|| tips.revision(&format!("refs/heads/{base}")))
                 .unwrap_or_else(|| integration.clone())
         };
@@ -673,7 +670,7 @@ fn scan(input: &Input) -> Result<Findings, String> {
         let local = tips.revision(&format!("refs/heads/{name}"));
         let head = match local {
             Some(head) => Some(head),
-            None => tips.revision(&format!("refs/remotes/{}/{name}", input.remote)),
+            None => tips.revision(&input.remote.branch_ref(name)),
         };
         let Some(head) = head else {
             continue;

@@ -146,6 +146,7 @@ fn resolve(s: &mut Store, id: &str) -> gear_model::GearResult<mail::ReplyResult>
             wait_on: None,
             wait_until: None,
             downgrade: false,
+            false_alarm: false,
             request_id: format!("r-{id}"),
         },
         T0 + 20,

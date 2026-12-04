@@ -1595,9 +1595,12 @@ fn a_seat_branch_that_holds_a_task_or_review_branch_is_refused() {
 #[test]
 fn the_remote_and_the_voyage_folder_default_to_the_names_gear_uses() {
     let cfg = parse(MINIMAL).unwrap();
-    assert_eq!(cfg.conventions.remote, gear_model::layout::REMOTE);
+    assert_eq!(cfg.conventions.remote, gear_app::origin::Origin::default());
     assert_eq!(cfg.conventions.voyage_dir, gear_model::layout::VOYAGE_DIR);
-    assert_eq!(cfg.conventions.remote, "origin");
+    assert_eq!(
+        cfg.conventions.remote,
+        gear_app::origin::Origin::Remote("origin".into())
+    );
     assert_eq!(cfg.conventions.voyage_dir, "gear/voyages/{milestone}");
     assert_eq!(validate(&cfg), vec![], "the defaults are valid");
 }
@@ -1609,9 +1612,32 @@ fn a_project_names_its_own_remote_and_voyage_folder() {
         "gate = \"make test\"\nremote = \"upstream\"\nvoyage_dir = \"plans/{project}/{milestone}\"",
     );
     let cfg = parse(&text).unwrap();
-    assert_eq!(cfg.conventions.remote, "upstream");
+    assert_eq!(
+        cfg.conventions.remote,
+        gear_app::origin::Origin::Remote("upstream".into())
+    );
     assert_eq!(cfg.conventions.voyage_dir, "plans/{project}/{milestone}");
     assert_eq!(validate(&cfg), vec![], "a project may name its own layout");
+}
+
+/// Local mode: `remote = ""` is no remote at all, and the GitHub mode, which
+/// reads and writes through one, is refused with it.
+#[test]
+fn an_empty_remote_is_local_mode_and_refuses_the_github_mode() {
+    let local = MINIMAL.replace(GATE_LINE, "gate = \"make test\"\nremote = \"\"");
+    let cfg = parse(&local).unwrap();
+    assert_eq!(cfg.conventions.remote, gear_app::origin::Origin::Local);
+    assert!(cfg.conventions.remote.is_local());
+    assert_eq!(validate(&cfg), vec![], "local mode is valid");
+
+    let github = format!("{local}\n[github]\nrepo = \"o/r\"\nmerge = \"pr\"\n");
+    let cfg = parse(&github).unwrap();
+    let issues = validate(&cfg);
+    assert_eq!(fields(&issues), vec!["github"], "{issues:?}");
+    assert!(
+        issues[0].problem.contains("needs a git remote"),
+        "{issues:?}"
+    );
 }
 
 #[test]
@@ -1623,9 +1649,10 @@ fn a_remote_and_a_voyage_folder_must_be_usable() {
         ))
         .unwrap()
     };
-    // No remote to fetch from, and a name with a space in it is two arguments
-    // to git.
-    for bad in ["", "  ", "up stream", "up\tstream"] {
+    // A blank name is no remote to fetch from, and a name with a space in it
+    // is two arguments to git. Only the exact `""` is local mode (no remote).
+    assert_eq!(fields(&validate(&with("remote", ""))), Vec::<String>::new());
+    for bad in ["  ", "up stream", "up\tstream"] {
         assert_eq!(
             fields(&validate(&with("remote", bad))),
             vec!["conventions.remote"],

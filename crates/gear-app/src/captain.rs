@@ -646,7 +646,14 @@ fn finish_rebind(
                         .ok()
                         .and_then(|names| names.get(&previous.pane_id).cloned().flatten())
                         .unwrap_or_else(|| previous.pane_id.clone());
-                    let text = request_text(project, pane, generation, &kind, &dir);
+                    let text = request_text(
+                        project,
+                        pane,
+                        generation,
+                        &kind,
+                        &dir,
+                        &config.conventions.remote,
+                    );
                     asked = matches!(herdr.prompt(&target, &text), Outcome::Ok(()));
                 }
                 request = Some(HandoverRequest {
@@ -927,9 +934,18 @@ fn newest_handover(root: &Path, directory: &str) -> Option<String> {
 /// The prompt `gear captain take` sends the previous captain: write the
 /// handover document from the template, commit it, and the new captain reads
 /// it before its task packet.
-fn request_text(project: &str, pane: &str, generation: i64, kind: &str, directory: &str) -> String {
+fn request_text(
+    project: &str,
+    pane: &str,
+    generation: i64,
+    kind: &str,
+    directory: &str,
+    origin: &crate::origin::Origin,
+) -> String {
+    // Local mode: nothing is pushed.
+    let save = format!("{} it", origin.commit_and_push());
     format!(
-        "Captain handover of {project}: pane {pane} took the captain seat at generation {generation} ({kind}). Write your handover document now, from `gear captain handover --facts`, under {directory} (named captain-<date>-<time>.md as the template says), following part B of the voyage's handover.md; commit and push it. The new captain reads it before its task packet. If it is not there within {HANDOVER_ASK_MIN} minutes, the new captain reads your session and writes part 2 itself."
+        "Captain handover of {project}: pane {pane} took the captain seat at generation {generation} ({kind}). Write your handover document now, from `gear captain handover --facts`, under {directory} (named captain-<date>-<time>.md as the template says), following part B of the voyage's handover.md; {save}. The new captain reads it before its task packet. If it is not there within {HANDOVER_ASK_MIN} minutes, the new captain reads your session and writes part 2 itself."
     )
 }
 
@@ -1061,7 +1077,8 @@ fn git_plan_state(repo: &str, plan_path: &str) -> Option<String> {
 
 /// The releases tagged in the checkout, newest first; `None` when git cannot
 /// answer. GEAR records no releases itself.
-fn git_releases(repo: &str, remote: &str, release: &str) -> Option<String> {
+fn git_releases(repo: &str, remote: &crate::origin::Origin, release: &str) -> Option<String> {
+    let branch = remote.short(release);
     let output = Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -1084,12 +1101,7 @@ fn git_releases(repo: &str, remote: &str, release: &str) -> Option<String> {
         let tip = Command::new("git")
             .arg("-C")
             .arg(repo)
-            .args([
-                "log",
-                "-1",
-                "--format=%h %cs",
-                &format!("{remote}/{release}"),
-            ])
+            .args(["log", "-1", "--format=%h %cs", &branch])
             .output()
             .ok()
             .filter(|output| output.status.success())
@@ -1097,10 +1109,10 @@ fn git_releases(repo: &str, remote: &str, release: &str) -> Option<String> {
             .filter(|tip| !tip.is_empty());
         return Some(match tip {
             Some(tip) => format!(
-                "no v* tags; the release branch {remote}/{release} is at {tip} (GEAR records no releases itself)"
+                "no v* tags; the release branch {branch} is at {tip} (GEAR records no releases itself)"
             ),
             None => format!(
-                "no v* tags, and {remote}/{release} cannot be read here (GEAR records no releases itself)"
+                "no v* tags, and {branch} cannot be read here (GEAR records no releases itself)"
             ),
         });
     }

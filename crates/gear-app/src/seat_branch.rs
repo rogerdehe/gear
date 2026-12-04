@@ -54,7 +54,12 @@ pub enum Settled {
 /// `p/hull/home/x` at once) or merely beside it (`p/hull/home` beside
 /// `p/hull/M2`, which would otherwise be left behind). A ref of another name
 /// that is a folder of `new` is refused with its name, and nothing is touched.
-pub fn settle(dir: &str, old: &str, new: &str, remote: &str) -> Result<Settled, String> {
+pub fn settle(
+    dir: &str,
+    old: &str,
+    new: &str,
+    remote: &crate::origin::Origin,
+) -> Result<Settled, String> {
     if old == new {
         return Ok(Settled::Free);
     }
@@ -74,7 +79,8 @@ pub fn settle(dir: &str, old: &str, new: &str, remote: &str) -> Result<Settled, 
     Ok(Settled::Renamed {
         old: old.to_string(),
         new: new.to_string(),
-        remote: move_remote(dir, remote, old, new),
+        // Local mode: the renamed local branch is the only one.
+        remote: move_remote(dir, remote.as_config(), old, new),
     })
 }
 
@@ -245,7 +251,13 @@ mod tests {
         let (_dir, path) = repo("rename");
         git(&path, &["branch", "p/hull/home"]).unwrap();
 
-        let settled = settle(&path, "p/hull/home", "p/hull/M2", "origin").unwrap();
+        let settled = settle(
+            &path,
+            "p/hull/home",
+            "p/hull/M2",
+            &crate::origin::Origin::default(),
+        )
+        .unwrap();
         assert!(
             matches!(&settled, Settled::Renamed { old, new, .. } if old == "p/hull/home" && new == "p/hull/M2"),
             "{settled:?}"
@@ -266,7 +278,13 @@ mod tests {
         let (_dir, path) = repo("foreign");
         git(&path, &["branch", "p/hull"]).unwrap();
         // The seat's branch is another one: `p/hull` is not its old name.
-        let error = settle(&path, "p/hull/home", "p/hull/M2", "origin").unwrap_err();
+        let error = settle(
+            &path,
+            "p/hull/home",
+            "p/hull/M2",
+            &crate::origin::Origin::default(),
+        )
+        .unwrap_err();
         assert!(error.contains("p/hull"), "{error}");
         assert_eq!(
             git(&path, &["rev-parse", "--verify", "refs/heads/p/hull"]).is_ok(),
@@ -293,7 +311,13 @@ mod tests {
         )
         .unwrap();
 
-        let settled = settle(worktree.to_str().unwrap(), "p/hull", "p/hull/M2", "origin").unwrap();
+        let settled = settle(
+            worktree.to_str().unwrap(),
+            "p/hull",
+            "p/hull/M2",
+            &crate::origin::Origin::default(),
+        )
+        .unwrap();
         assert!(matches!(settled, Settled::Renamed { .. }), "{settled:?}");
         assert_eq!(
             git(&path, &["rev-parse", "--abbrev-ref", "HEAD"]),
@@ -312,11 +336,23 @@ mod tests {
     fn a_free_name_settles_nothing() {
         let (_dir, path) = repo("free");
         assert_eq!(
-            settle(&path, "p/hull/home", "p/hull/M2", "origin").unwrap(),
+            settle(
+                &path,
+                "p/hull/home",
+                "p/hull/M2",
+                &crate::origin::Origin::default()
+            )
+            .unwrap(),
             Settled::Free
         );
         assert_eq!(
-            settle(&path, "p/hull/home", "p/hull/home", "origin").unwrap(),
+            settle(
+                &path,
+                "p/hull/home",
+                "p/hull/home",
+                &crate::origin::Origin::default()
+            )
+            .unwrap(),
             Settled::Free
         );
     }

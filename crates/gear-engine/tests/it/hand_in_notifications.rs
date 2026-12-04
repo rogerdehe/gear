@@ -198,6 +198,7 @@ fn result_is_recorded_without_a_captain_action_or_doorbell() {
             wait_on: None,
             wait_until: None,
             downgrade: false,
+            false_alarm: false,
             request_id: "resolve-result".into(),
         },
         NOW + 6,

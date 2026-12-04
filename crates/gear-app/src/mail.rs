@@ -247,10 +247,7 @@ fn send_inner(
                         if let Ok(config) = crate::config::latest(store, &ctx.project) {
                             if let Some(configured) = config.lanes.iter().find(|l| l.name == lane) {
                                 if !configured.owns.is_empty() {
-                                    let base = format!(
-                                        "refs/remotes/{}/{}",
-                                        conventions.remote, gate.integration
-                                    );
+                                    let base = conventions.remote.branch_ref(&gate.integration);
                                     if let Some(files) =
                                         crate::base::changed_files(&gate.worktree, &base, candidate)
                                     {
@@ -297,9 +294,21 @@ fn send_inner(
             if let (true, Some(lane)) = (is_temp, lane) {
                 let conventions = crate::config::conventions_or_default(store, &ctx.project)?;
                 // The reviewer's commit goes onto the task's branch, which for
-                // a member of a feature is the feature's branch (T-579).
-                let branch =
-                    crate::base::pushed_branch(store, &conventions, &ctx.project, &lane, task)?;
+                // a member of a feature is the feature's branch (T-579). In
+                // local mode the task branch is checked out in the lane's
+                // worktree and nobody pushes: the review commit stays on the
+                // review's own local branch, which the merge takes with the
+                // candidate.
+                let branch = if conventions.remote.is_local() {
+                    gear_model::branch::review_branch(
+                        &conventions.review_branch,
+                        &ctx.project,
+                        &lane,
+                        task,
+                    )
+                } else {
+                    crate::base::pushed_branch(store, &conventions, &ctx.project, &lane, task)?
+                };
                 let worktree = std::env::current_dir().map_err(|error| {
                     GearError::new(
                         ErrorCode::BadFormat,
@@ -1185,9 +1194,11 @@ pub enum ReplyMode {
     Reopen,
 }
 
-/// The opening of a reply that resolves an item GEAR raised as a false alarm
-/// (`gear reply --false-alarm`): the rest of the text says why it was wrong.
-/// The marked items are where GEAR's own fixes start.
+/// The opening of the result of an item GEAR raised that was resolved as a
+/// false alarm (`gear reply --false-alarm`): the rest says why it was wrong.
+/// The marked items are where GEAR's own fixes start. The flag
+/// ([`ReplyArgs::false_alarm`]) says it is one, never the words: a plain reply
+/// may begin with the same words.
 pub const FALSE_ALARM: &str = "false alarm: ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1199,6 +1210,9 @@ pub struct ReplyArgs {
     pub wait_until: Option<Ts>,
     /// Only adjusts urgency; with no explicit mode the CLI passes Note.
     pub downgrade: bool,
+    /// `--false-alarm`: the item is GEAR's own mistake. Only this flag makes a
+    /// reply a false alarm, whatever its text says.
+    pub false_alarm: bool,
     pub request_id: String,
 }
 
@@ -1795,7 +1809,7 @@ pub fn reply(
             // A false alarm on an item settled elsewhere (a station, a
             // friction, a verdict) only marks it: its state stays, and the
             // place that settles it still does.
-            let false_alarm = args.text.starts_with(FALSE_ALARM);
+            let false_alarm = args.false_alarm;
             let mut mark_only: Vec<String> = Vec::new();
             for (_, id) in &ids {
                 // A repeated id is handled once; the first place keeps it.
@@ -1886,7 +1900,7 @@ pub fn reply(
                 }
                 // A false alarm is GEAR's own mistake: only an item the
                 // engine raised can be one, and it is resolved.
-                if args.text.starts_with(FALSE_ALARM)
+                if args.false_alarm
                     && (message.sender != "engine" || args.mode != ReplyMode::Resolve)
                 {
                     return Err(GearError::new(
