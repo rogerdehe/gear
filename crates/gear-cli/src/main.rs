@@ -2139,26 +2139,24 @@ fn run_show(
                 let env = gear_app::identity::env_of_captain(tx, env, fp.as_ref(), prefix)?;
                 (prefix.to_string(), bare.to_string(), env)
             }
-            _ => {
-                if !is_task_id(target) {
-                    return Err(GearError::new(
-                        gear_model::ErrorCode::BadFormat,
-                        format!(
-                            "--show {target} is not supported: only a task id (T-n) can be shown"
-                        ),
-                    ));
-                }
-                (String::new(), target.to_string(), env.clone())
-            }
+            _ => (String::new(), target.to_string(), env.clone()),
         };
-        if !is_task_id(&task) {
+        if !is_task_id(&task) && !is_message_id(&task) {
             return Err(GearError::new(
                 gear_model::ErrorCode::BadFormat,
-                format!("--show {target} is not supported: only a task id (T-n) can be shown"),
+                format!(
+                    "--show {target} is not supported: only a task id (T-n) or a message id (M-n) can be shown"
+                ),
             ));
         }
         // The identity of the home page: a registered seat of the project.
         let (ctx, seat) = gear_app::identity::require_seat(tx, &env, fp.as_ref(), None, None)?;
+        // A message of the project (spider F-24: a reviewer could not read the
+        // captain's approval a lane cited, and asked the captain again): its
+        // header, its body, the captain's answer kept on it and the replies.
+        if is_message_id(&task) {
+            return Ok((show_message(tx, &ctx.project, &task)?, ctx.project.clone(), None));
+        }
         let text = gear_app::plan::render_task_packet(tx, &ctx.project, &task)?;
         // Only the task's own lane is told its changed rules: a look by the
         // captain or a reviewer must not use the notice up.
@@ -2207,6 +2205,53 @@ fn project_standard(store: &mut gear_store::Store, project: &str) -> Option<Stri
         return None;
     }
     Some(text.to_string())
+}
+
+/// A message id is `M-<n>`.
+fn is_message_id(target: &str) -> bool {
+    target
+        .strip_prefix("M-")
+        .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `gear --show M-<n>`: one message of the caller's project, with the answer
+/// kept on it and the messages that reply to it.
+fn show_message(tx: &gear_store::Tx<'_>, project: &str, id: &str) -> GearResult<String> {
+    let message = tx.get_message(project, id)?.ok_or_else(|| {
+        GearError::new(
+            gear_model::ErrorCode::NoTarget,
+            format!("no message {id} in project {project}"),
+        )
+    })?;
+    let mut text = format!(
+        "# {} from {} to {} ({}, {}{})\nthread: {}\n\n{}\n",
+        message.id,
+        message.sender,
+        message.recipient,
+        message.kind.as_str(),
+        message.state.as_str(),
+        message
+            .task
+            .as_deref()
+            .map(|t| format!(", task {t}"))
+            .unwrap_or_default(),
+        message.thread,
+        message.body.trim_end(),
+    );
+    if let Some(result) = message.result.as_deref().filter(|r| !r.trim().is_empty()) {
+        text.push_str(&format!("\n## Answer kept on it\n{}\n", result.trim_end()));
+    }
+    for reply in tx.thread_messages(project, &message.thread)? {
+        if reply.reply_to.as_deref() == Some(id) {
+            text.push_str(&format!(
+                "\n## {} from {}\n{}\n",
+                reply.id,
+                reply.sender,
+                reply.body.trim_end()
+            ));
+        }
+    }
+    Ok(text)
 }
 
 /// A task id is `T-<n>`; every other `--show` target is rejected by name.
@@ -11802,7 +11847,7 @@ path="api"
     #[test]
     fn show_other_target_is_bad_format() {
         let (mut store, mut herdr) = world();
-        for target in ["queue", "draft", "M-1"] {
+        for target in ["queue", "draft", "M-x"] {
             let err = run_show(
                 &mut store,
                 &env("heat", LANE_PANE),
@@ -11814,6 +11859,57 @@ path="api"
             assert_eq!(err.code, gear_model::ErrorCode::BadFormat, "{target}");
             assert!(err.detail.contains(target), "{target}: {}", err.detail);
         }
+    }
+
+    /// spider F-24: any seat of the project reads a message by id — a
+    /// reviewer reads the captain's approval a lane cites — with the answer
+    /// kept on it.
+    #[test]
+    fn show_prints_a_message_of_the_project() {
+        let (mut store, mut herdr) = world();
+        seed_task(&mut store, "T-1", Some("heat"));
+        let id = store
+            .write(|tx| {
+                let item = tx.insert_message(&gear_store::NewMessage {
+                    meta: None,
+                    project: "p".into(),
+                    thread: "T-1:1".into(),
+                    task: Some("T-1".into()),
+                    attempt: Some(1),
+                    sender: "p:heat".into(),
+                    sender_gen: 1,
+                    recipient: "p:captain".into(),
+                    kind: gear_model::MsgKind::Question,
+                    urgent: false,
+                    body: "may I skip the real render?".into(),
+                    reply_to: None,
+                    needs_ack: false,
+                    state: gear_model::MsgState::Open,
+                    created: T0,
+                })?;
+                tx.update_message_state(
+                    "p",
+                    &item.id,
+                    gear_model::MsgState::Resolved,
+                    Some("yes: a diagnostic render is enough"),
+                    None,
+                    None,
+                    T0 + 1,
+                )?;
+                Ok(item.id)
+            })
+            .unwrap();
+        let out = run_show(
+            &mut store,
+            &env("heat", LANE_PANE),
+            Some(&mut herdr as &mut dyn gear_herdr::HerdrRead),
+            &id,
+            false,
+        )
+        .unwrap();
+        assert!(out.contains("may I skip the real render?"), "{out}");
+        assert!(out.contains("yes: a diagnostic render is enough"), "{out}");
+        assert!(out.contains("from p:heat to p:captain"), "{out}");
     }
 
     #[test]
