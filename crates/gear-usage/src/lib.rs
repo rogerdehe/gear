@@ -4,7 +4,7 @@
 //!
 //! - `pi-jsonl` — the session file pi names;
 //! - `codex-rollout` — the rollout file of a thread, under
-//!   `~/.codex/sessions/YYYY/MM/DD`;
+//!   `$CODEX_HOME/sessions/YYYY/MM/DD` (`~/.codex` when it is not set);
 //! - `claude-jsonl` — the session file under `~/.claude/projects/*/`;
 //! - `opencode-db` — the `session_message` table of
 //!   `~/.local/share/opencode/opencode.db`;
@@ -815,22 +815,57 @@ fn pick(columns: &[String], names: &[&str]) -> Option<String> {
         .map(|name| name.to_string())
 }
 
+/// The folder Codex keeps its files in on this machine: `$CODEX_HOME`, else
+/// `~/.codex`.
+pub fn codex_home() -> PathBuf {
+    codex_home_with(&home(), std::env::var_os("CODEX_HOME").map(PathBuf::from))
+}
+
+/// [`codex_home`] with the `CODEX_HOME` given; an empty one is not set.
+pub fn codex_home_with(home: &Path, codex_home: Option<PathBuf>) -> PathBuf {
+    codex_home
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| home.join(".codex"))
+}
+
+/// The Codex folders a lookup in `home` reads. `CODEX_HOME` belongs to this
+/// machine's own home only: a caller with a folder of its own reads that one.
+fn codex_homes(home: &Path) -> Vec<PathBuf> {
+    let default = home.join(".codex");
+    if home != self::home() {
+        return vec![default];
+    }
+    let own = codex_home();
+    if own == default {
+        vec![own]
+    } else {
+        // A session started without the variable is under the default.
+        vec![own, default]
+    }
+}
+
 /// The rollout file of a Codex thread: the newest one of the last fourteen
-/// days under `~/.codex/sessions/YYYY/MM/DD`.
+/// days under the `sessions/YYYY/MM/DD` of its Codex folder.
 fn codex_rollout_path(home: &Path, thread: &str) -> Option<PathBuf> {
     // A session ref that is a file is that file.
     let direct = PathBuf::from(thread);
     if direct.is_file() {
         return Some(direct);
     }
-    let root = home.join(".codex").join("sessions");
+    codex_homes(home)
+        .iter()
+        .find_map(|codex| rollout_under(&codex.join("sessions"), thread))
+}
+
+/// The rollout file of a thread under one `sessions` folder.
+fn rollout_under(root: &Path, thread: &str) -> Option<PathBuf> {
     let now = now_epoch();
     let suffix = format!("-{thread}.jsonl");
     // T-525: newest day first, and the first match wins. The lookup used to
     // read every day directory of the last fortnight to keep the newest match,
     // which is the same file: a day directory's day is its name, so a match in
     // a newer day is a newer rollout than any in an older one.
-    let mut days = codex_day_dirs(&root);
+    let mut days = codex_day_dirs(root);
     days.sort_by(|a, b| b.0.cmp(&a.0));
     for (day, dir) in days {
         let age = now - day;
@@ -1511,4 +1546,39 @@ pub fn round_usage(
         usage: total,
         cost_source,
     })
+}
+
+#[cfg(test)]
+mod codex_home_tests {
+    use super::*;
+
+    #[test]
+    fn codex_home_names_the_folder_and_an_empty_one_is_not_set() {
+        let home = Path::new("/h");
+        let default = PathBuf::from("/h/.codex");
+        assert_eq!(codex_home_with(home, None), default);
+        assert_eq!(codex_home_with(home, Some(PathBuf::new())), default);
+        assert_eq!(
+            codex_home_with(home, Some(PathBuf::from("/data/codex"))),
+            PathBuf::from("/data/codex")
+        );
+        // A caller's own folder never reads this machine's CODEX_HOME.
+        assert_eq!(codex_homes(home), vec![default]);
+    }
+
+    #[test]
+    fn a_rollout_is_found_under_the_codex_home_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let codex = codex_home_with(Path::new("/h"), Some(dir.path().to_path_buf()));
+        // codex_day_dir is under `<home>/.codex`: keep its day part only.
+        let day = codex_day_dir(Path::new(""), now_epoch());
+        let sessions = codex.join(day.strip_prefix(".codex").unwrap());
+        std::fs::create_dir_all(&sessions).unwrap();
+        let file = sessions.join("rollout-2026-12-03T20-04-03-thread-1.jsonl");
+        std::fs::write(&file, "{}\n").unwrap();
+        assert_eq!(
+            rollout_under(&codex.join("sessions"), "thread-1"),
+            Some(file)
+        );
+    }
 }
