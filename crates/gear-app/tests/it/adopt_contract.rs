@@ -338,3 +338,39 @@ fn the_page_shows_the_attempt_with_an_update_among_several() {
     let a = s.read(|tx| tx.get_attempt("p", "T-1", 1)).unwrap().unwrap();
     assert_eq!((a.adopted_version, a.pending_update), (2, None));
 }
+
+/// spider M1.1: a failed review waits for the captain's verdict; the captain's
+/// page names it with the command that delivers the rework.
+#[test]
+fn the_captains_page_names_a_failed_review_waiting_for_its_verdict() {
+    let mut s = working();
+    s.write(|tx| {
+        submit_result(tx, "p", "T-1", 1, 1, "abc1234", "Report: r", NOW + 5)?;
+        tx.insert_review_verdict(&gear_store::ReviewVerdictRow {
+            project: "p".into(),
+            task: "T-1".into(),
+            attempt: 1,
+            passed: false,
+            findings: "F1: missing guard".into(),
+            by_seat: "p:review-1".into(),
+            created: NOW + 6,
+        })
+    })
+    .unwrap();
+    let (env, fp) = cap();
+    let page = home::build(&mut s, &env, Some(&fp), NOW + 20).unwrap();
+    assert!(page.text.contains("VERDICTS TO WRITE (1)"), "{}", page.text);
+    assert!(
+        page.text.contains(
+            "T-1 attempt 1: the review failed; its rework is delivered once you write the verdict"
+        ),
+        "{}",
+        page.text
+    );
+    assert!(
+        page.text
+            .contains("T-1 attempt=1 contract=1 candidate=abc1234 fail rework="),
+        "{}",
+        page.text
+    );
+}

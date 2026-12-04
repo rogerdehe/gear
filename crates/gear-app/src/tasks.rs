@@ -565,6 +565,57 @@ pub fn verdict_hint(
     }))
 }
 
+/// The review fails that wait for the captain's verdict (spider M1.1: a
+/// failed review left the task "verifying", and its rework was never delivered
+/// because no `# Verdicts` line was written): the task, the attempt and the
+/// hint whose line settles it.
+pub fn fails_waiting_for_verdict(
+    tx: &Tx<'_>,
+    project: &str,
+) -> GearResult<Vec<(String, i64, VerdictHint)>> {
+    let mut waiting = Vec::new();
+    for review in tx.reviews_to_settle(project)? {
+        if review.passed {
+            continue;
+        }
+        let Some(task_row) = tx.get_task(project, &review.task)? else {
+            continue;
+        };
+        if task_row.state != TaskState::Verifying {
+            continue;
+        }
+        let Some(attempt_row) = tx.get_attempt(project, &review.task, review.attempt)? else {
+            continue;
+        };
+        let Some(candidate) = attempt_row.candidate.clone() else {
+            continue;
+        };
+        let voyage_dir = conventions_of(tx, project).voyage_dir;
+        let hint = VerdictHint {
+            milestone: task_row.milestone.clone(),
+            plan: gear_model::layout::plan_file(
+                &voyage_dir,
+                project,
+                task_row.milestone.as_deref().unwrap_or("<M>"),
+            ),
+            line: format!(
+                "{} attempt={} contract={} candidate={candidate} fail {}=\"…\"",
+                review.task,
+                review.attempt,
+                attempt_row.adopted_version,
+                if rework_rounds_over_cap(tx, project, &review.task, review.attempt)? {
+                    "ruling"
+                } else {
+                    "rework"
+                }
+            ),
+            remerge: None,
+        };
+        waiting.push((review.task.clone(), review.attempt, hint));
+    }
+    Ok(waiting)
+}
+
 /// Whether two candidates name the same commit (M7 backlog, T-457): equal, or
 /// both at least 7 characters of hex and one a prefix of the other, ignoring
 /// ASCII case. A verdict may name a candidate by any sha prefix of the stored

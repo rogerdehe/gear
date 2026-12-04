@@ -206,6 +206,19 @@ pub fn build_with_agents(
                     (!thread.open.is_empty()).then_some(thread)
                 })
                 .collect();
+            // A failed review waits for the captain's verdict: the task stays
+            // verifying and no rework goes until the line is written.
+            let fails = crate::tasks::fails_waiting_for_verdict(tx, &ctx.project)?;
+            if !fails.is_empty() {
+                lines.push(String::new());
+                lines.push(format!("VERDICTS TO WRITE ({})", fails.len()));
+                for (task, attempt, hint) in &fails {
+                    lines.push(format!(
+                        "  {task} attempt {attempt}: the review failed; its rework is delivered once you write the verdict: {}",
+                        verdict_command(hint)
+                    ));
+                }
+            }
             if !batch.is_empty() {
                 lines.push(String::new());
                 lines.push(format!("INBOX ({} threads)", batch.len()));
