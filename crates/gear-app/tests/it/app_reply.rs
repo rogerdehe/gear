@@ -164,6 +164,7 @@ fn reply_args(ids: &[&str], mode: ReplyMode, request_id: &str) -> ReplyArgs {
         wait_on: None,
         wait_until: None,
         downgrade: false,
+        false_alarm: false,
         request_id: request_id.into(),
     }
 }
@@ -1140,6 +1141,7 @@ fn a_false_alarm_is_resolved_on_an_engine_item_only() {
     let question = ask(&mut s, "heat", LANE_PANE, "which schema?", "s1", NOW);
     let mut args = reply_args(&[&alarm], ReplyMode::Resolve, "r1");
     args.text = format!("{}the captain's own running stack", mail::FALSE_ALARM);
+    args.false_alarm = true;
 
     mail::reply(
         &mut s,
@@ -1174,6 +1176,32 @@ fn a_false_alarm_is_resolved_on_an_engine_item_only() {
     assert_eq!(state_of(&mut s, &question), MsgState::Open);
 }
 
+/// Only `--false-alarm` makes a false alarm: a plain reply whose words begin
+/// the same way is an ordinary reply (toylocal M-33: refused as a false alarm).
+#[test]
+fn a_reply_that_only_says_false_alarm_is_an_ordinary_reply() {
+    let mut s = world();
+    let question = ask(
+        &mut s,
+        "heat",
+        LANE_PANE,
+        "is the stash worth keeping?",
+        "s1",
+        NOW,
+    );
+    let mut args = reply_args(&[&question], ReplyMode::Resolve, "r1");
+    args.text = "false alarm: the stash holds only a compiled file".into();
+    mail::reply(
+        &mut s,
+        &captain_env(),
+        Some(&fp(CAP_PANE, "codex")),
+        &args,
+        NOW + 1,
+    )
+    .unwrap();
+    assert_eq!(state_of(&mut s, &question), MsgState::Resolved);
+}
+
 /// A false alarm on an item settled elsewhere (a station item, settled by a
 /// plan line) only marks it: the item keeps its state and is not refused.
 #[test]
@@ -1203,6 +1231,7 @@ fn a_false_alarm_on_a_station_item_marks_it_and_keeps_it_open() {
         .id;
     let mut args = reply_args(&[&station], ReplyMode::Resolve, "r1");
     args.text = format!("{}three tasks are still unmerged", mail::FALSE_ALARM);
+    args.false_alarm = true;
 
     mail::reply(
         &mut s,

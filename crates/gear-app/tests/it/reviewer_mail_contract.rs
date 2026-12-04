@@ -177,6 +177,7 @@ fn reply(
         wait_on: None,
         wait_until: None,
         downgrade: false,
+        false_alarm: false,
         request_id: request_id.into(),
     };
     mail::reply(s, &captain_env(), Some(&fp(CAP_PANE, "codex")), &args, now)
@@ -341,6 +342,7 @@ fn a_resolved_item_is_reopened() {
         wait_on: None,
         wait_until: None,
         downgrade: false,
+        false_alarm: false,
         request_id: "r2".into(),
     };
     let result = mail::reply(
@@ -382,6 +384,7 @@ fn a_reopen_of_an_open_item_is_refused() {
         wait_on: None,
         wait_until: None,
         downgrade: false,
+        false_alarm: false,
         request_id: "r1".into(),
     };
     let error = mail::reply(

@@ -4335,6 +4335,7 @@ fn run_reply(
         wait_on,
         wait_until,
         downgrade: c.downgrade,
+        false_alarm: c.false_alarm,
         request_id: require_request_id(&c.request_id)?,
     };
     let fp = observe_identity(store, env, herdr)?;

@@ -1194,9 +1194,11 @@ pub enum ReplyMode {
     Reopen,
 }
 
-/// The opening of a reply that resolves an item GEAR raised as a false alarm
-/// (`gear reply --false-alarm`): the rest of the text says why it was wrong.
-/// The marked items are where GEAR's own fixes start.
+/// The opening of the result of an item GEAR raised that was resolved as a
+/// false alarm (`gear reply --false-alarm`): the rest says why it was wrong.
+/// The marked items are where GEAR's own fixes start. The flag
+/// ([`ReplyArgs::false_alarm`]) says it is one, never the words: a plain reply
+/// may begin with the same words.
 pub const FALSE_ALARM: &str = "false alarm: ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1208,6 +1210,9 @@ pub struct ReplyArgs {
     pub wait_until: Option<Ts>,
     /// Only adjusts urgency; with no explicit mode the CLI passes Note.
     pub downgrade: bool,
+    /// `--false-alarm`: the item is GEAR's own mistake. Only this flag makes a
+    /// reply a false alarm, whatever its text says.
+    pub false_alarm: bool,
     pub request_id: String,
 }
 
@@ -1804,7 +1809,7 @@ pub fn reply(
             // A false alarm on an item settled elsewhere (a station, a
             // friction, a verdict) only marks it: its state stays, and the
             // place that settles it still does.
-            let false_alarm = args.text.starts_with(FALSE_ALARM);
+            let false_alarm = args.false_alarm;
             let mut mark_only: Vec<String> = Vec::new();
             for (_, id) in &ids {
                 // A repeated id is handled once; the first place keeps it.
@@ -1895,7 +1900,7 @@ pub fn reply(
                 }
                 // A false alarm is GEAR's own mistake: only an item the
                 // engine raised can be one, and it is resolved.
-                if args.text.starts_with(FALSE_ALARM)
+                if args.false_alarm
                     && (message.sender != "engine" || args.mode != ReplyMode::Resolve)
                 {
                     return Err(GearError::new(

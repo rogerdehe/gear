@@ -6604,6 +6604,25 @@ fn push_section(body: &mut String, lines: &[String], command: &str) {
     }
 }
 
+/// Whether every file `sha` changed since it left `integration` reads the
+/// same on `integration`: the branch's work is there, whatever commits carried
+/// it. A diff git cannot answer is not.
+fn content_on(dir: &Path, sha: &str, integration: &str) -> bool {
+    let Ok(base) = git(dir, &["merge-base", sha, integration]) else {
+        return false;
+    };
+    let Ok(paths) = git(dir, &["diff", "--name-only", base.trim(), sha]) else {
+        return false;
+    };
+    let paths: Vec<&str> = paths.lines().filter(|p| !p.trim().is_empty()).collect();
+    if paths.is_empty() {
+        return true;
+    }
+    let mut args = vec!["diff", "--quiet", sha, integration, "--"];
+    args.extend(paths);
+    git(dir, &args).is_ok()
+}
+
 /// Delete the branches of cancelled tasks and name the branches older than
 /// the project's limit, in one item to the captain.
 fn sweep_in(
@@ -6670,8 +6689,12 @@ fn sweep_in(
         // integration branch is deleted, and one whose commits the integration
         // branch does not have is named to the captain with them.
         if branch.state == TaskState::Done {
+            // On it by content too: a squash merge (and a cherry-pick) lands
+            // a branch's changes without its commits (toylocal M-33: a review
+            // branch left checked out at its merge was named as lost work).
             let on_integration = integration_sha.is_some_and(|sha| {
                 git(dir, &["merge-base", "--is-ancestor", &branch.sha, sha]).is_ok()
+                    || content_on(dir, &branch.sha, sha)
             });
             if on_integration {
                 if remote.delete(dir, &branch.name) {
@@ -6826,8 +6849,9 @@ fn sweep_in(
             thread: format!("branches:{now}"),
             task: None,
             attempt: None,
-            sender: captain.id.clone(),
-            sender_gen: 1,
+            // GEAR's own item, so a wrong one can be marked a false alarm.
+            sender: "engine".into(),
+            sender_gen: 0,
             recipient: captain.id,
             kind: MsgKind::System,
             urgent,
@@ -8087,6 +8111,41 @@ fn resolve_wait(store: &mut Store, project: &str, task: &str, now: Ts) -> GearRe
 
 #[cfg(test)]
 mod tests {
+
+    /// A squash merge lands a branch's changes without its commits: the branch
+    /// is on the integration branch by content (toylocal M-33), and one more
+    /// change of its own is not.
+    #[test]
+    fn a_squashed_branch_is_on_the_integration_branch_by_content() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        let run = |args: &[&str]| git(dir, args).unwrap();
+        run(&["init", "-q", "-b", "dev"]);
+        run(&["config", "user.email", "t@t"]);
+        run(&["config", "user.name", "t"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "one"]);
+        run(&["switch", "-q", "-c", "review/t2"]);
+        for text in ["two\n", "three\n"] {
+            std::fs::write(dir.join("a.txt"), text).unwrap();
+            run(&["commit", "-q", "-am", text.trim()]);
+        }
+        let branch = run(&["rev-parse", "HEAD"]).trim().to_string();
+        run(&["switch", "-q", "dev"]);
+        run(&["merge", "-q", "--squash", "review/t2"]);
+        run(&["commit", "-q", "-m", "squashed"]);
+        let dev = run(&["rev-parse", "HEAD"]).trim().to_string();
+        assert!(git(dir, &["merge-base", "--is-ancestor", &branch, &dev]).is_err());
+        assert!(content_on(dir, &branch, &dev));
+
+        run(&["switch", "-q", "review/t2"]);
+        std::fs::write(dir.join("b.txt"), "more\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "more"]);
+        let more = run(&["rev-parse", "HEAD"]).trim().to_string();
+        assert!(!content_on(dir, &more, &dev));
+    }
     use super::*;
     use std::fs;
     use std::path::PathBuf;
@@ -12552,8 +12611,9 @@ gate = "{gate}"
         // The lane it moved to left work the integration branch does not have.
         sh(
             &work,
-            "git checkout -q -b heat/t8 && git -c user.email=t@t -c user.name=t \
-             commit -q --allow-empty -m extra && git push -q origin HEAD:refs/heads/heat/t8",
+            "git checkout -q -b heat/t8 && echo extra > extra.txt && git add extra.txt \
+             && git -c user.email=t@t -c user.name=t commit -q -m extra \
+             && git push -q origin HEAD:refs/heads/heat/t8",
         );
         sh(&work, "git checkout -q dev");
         let mut store = world(TaskState::Ready);
@@ -12694,8 +12754,9 @@ gate = "{gate}"
         // The lane it moved to left work the integration branch does not have.
         sh(
             &work,
-            "git checkout -q -b heat/t8 && git -c user.email=t@t -c user.name=t \
-             commit -q --allow-empty -m extra && git push -q origin HEAD:refs/heads/heat/t8",
+            "git checkout -q -b heat/t8 && echo extra > extra.txt && git add extra.txt \
+             && git -c user.email=t@t -c user.name=t commit -q -m extra \
+             && git push -q origin HEAD:refs/heads/heat/t8",
         );
         sh(&work, "git checkout -q dev");
         let mut store = world(TaskState::Ready);
@@ -18361,7 +18422,7 @@ gate = "{project_gate}"
             sh(
                 &work,
                 &format!(
-                    "git -c user.email=t@t -c user.name=t commit -q --allow-empty -m 'work {i}'"
+                    "echo {i} > work.txt && git add work.txt && git -c user.email=t@t -c user.name=t commit -q -m 'work {i}'"
                 ),
             );
         }
