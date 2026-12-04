@@ -2313,9 +2313,14 @@ fn free_seat(
                 seats.push(seat);
             }
         }
+        // A warm start cut short (its agent was not up yet when a hand-in
+        // came, and a waiting hand-in stops the warm starts) is free too: the
+        // job carries the start on (toylocal M2: the seat stayed `Starting`
+        // with no task and held the only slot, so no review ever started).
         let available = |seat: &&SeatRow| {
             seat.role == SeatRole::Temp
-                && matches!(seat.state, SeatState::Standby | SeatState::Released)
+                && (matches!(seat.state, SeatState::Standby | SeatState::Released)
+                    || (seat.state == SeatState::Starting && seat.task_id.is_none()))
                 && seat.name.starts_with("review-")
         };
         let mut ordered: Vec<SeatRow> = Vec::new();
@@ -2346,7 +2351,7 @@ fn free_seat(
         for seat in seats
             .iter()
             .filter(available)
-            .filter(|seat| seat.state == SeatState::Released)
+            .filter(|seat| matches!(seat.state, SeatState::Starting | SeatState::Released))
         {
             if !ordered.iter().any(|seen| seen.id == seat.id) {
                 ordered.push(seat.clone());
@@ -5374,8 +5379,12 @@ fn reviewer_free_for_a_hand_in(tx: &Tx<'_>, project: &str, quota: i64) -> GearRe
             .get_meta(&pending_review_key(&seat.id))?
             .is_some_and(|value| !value.is_empty());
         if occupies_quota(seat.state) || seat.state == SeatState::Unknown {
-            // A warm seat with no job of its own takes this hand-in.
-            if !in_flight && seat.state == SeatState::Standby {
+            // A warm seat with no job of its own takes this hand-in, a warm
+            // start cut short too.
+            if !in_flight
+                && (seat.state == SeatState::Standby
+                    || (seat.state == SeatState::Starting && seat.task_id.is_none()))
+            {
                 return Ok(true);
             }
             occupying += 1;
@@ -9456,6 +9465,40 @@ review = [{ model = "gpt-6.1-sol", cli = "codex", args = ["-c", "model_reasoning
             "commit"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// toylocal M2: a warm start cut short (`Starting`, no task) is free for
+    /// a hand-in: the job carries the start on. Before, the seat held the only
+    /// slot and no job took it, so no review ever started.
+    #[test]
+    fn a_warm_start_cut_short_is_free_for_a_hand_in() {
+        let mut store = world(CONFIG);
+        let mut herdr = FakeHerdr::new();
+        store
+            .write(|tx| {
+                testing::seed_active_seat(
+                    tx,
+                    "p",
+                    "review-1",
+                    SeatRole::Temp,
+                    "w9:p1",
+                    "codex",
+                    T0,
+                )?;
+                tx.set_seat_state("p:review-1", SeatState::Starting, None, T0)?;
+                tx.clear_seat_task("p:review-1")
+            })
+            .unwrap();
+        assert_eq!(
+            free_seat(&mut store, &mut herdr, "p", "T-1", "codex")
+                .unwrap()
+                .map(|seat| seat.id)
+                .as_deref(),
+            Some("p:review-1")
+        );
+        assert!(store
+            .read(|tx| reviewer_free_for_a_hand_in(tx, "p", 1))
+            .unwrap());
     }
 
     #[test]
