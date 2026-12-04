@@ -305,7 +305,14 @@ fn dev_with_ages(r: &Repos, ages: &[i64]) -> Vec<String> {
 fn a_candidate_that_contains_the_integration_branch_is_accepted() {
     let r = repos();
     let candidate = r.candidate("heat/t1", "origin/dev", "my work");
-    require_current_base(&r.lane, "origin", "dev", &candidate, 30).unwrap();
+    require_current_base(
+        &r.lane,
+        &gear_app::origin::Origin::default(),
+        "dev",
+        &candidate,
+        30,
+    )
+    .unwrap();
 }
 
 /// T-221: a base that moved during the lane's own suite is not a stale base.
@@ -325,7 +332,14 @@ fn a_candidate_behind_a_recent_base_that_merges_clean_is_accepted() {
         !is_ancestor(&r.lane, "origin/dev", &candidate),
         "the tip is not in the candidate"
     );
-    require_current_base(&r.lane, "origin", "dev", &candidate, 30).unwrap();
+    require_current_base(
+        &r.lane,
+        &gear_app::origin::Origin::default(),
+        "dev",
+        &candidate,
+        30,
+    )
+    .unwrap();
 }
 
 /// T-221: a base that is old is a stale base: a candidate that is only based
@@ -338,7 +352,14 @@ fn a_candidate_behind_the_integration_branch_is_refused() {
     // The lane worked on the forty-minute-old commit.
     let stale = r.candidate("data/stale", &shas[1], "old work");
 
-    let err = require_current_base(&r.lane, "origin", "dev", &stale, 30).unwrap_err();
+    let err = require_current_base(
+        &r.lane,
+        &gear_app::origin::Origin::default(),
+        "dev",
+        &stale,
+        30,
+    )
+    .unwrap_err();
     assert_eq!(err.code, ErrorCode::BadFormat);
     assert!(
         err.detail
@@ -380,7 +401,14 @@ fn a_recent_base_with_a_conflicting_change_is_refused() {
     // conflict, not an old base.
     assert!(is_ancestor(&r.lane, &shas[1], &candidate));
 
-    let err = require_current_base(&r.lane, "origin", "dev", &candidate, 30).unwrap_err();
+    let err = require_current_base(
+        &r.lane,
+        &gear_app::origin::Origin::default(),
+        "dev",
+        &candidate,
+        30,
+    )
+    .unwrap_err();
     assert_eq!(err.code, ErrorCode::BadFormat);
     assert!(
         err.detail
@@ -398,7 +426,14 @@ fn a_candidate_behind_the_integration_branch_is_refused_without_a_window() {
     // The candidate is based on the commit before the current origin/dev tip.
     let candidate = r.candidate("data/stale", &r.older, "old work");
 
-    let err = require_current_base(&r.lane, "origin", "dev", &candidate, 0).unwrap_err();
+    let err = require_current_base(
+        &r.lane,
+        &gear_app::origin::Origin::default(),
+        "dev",
+        &candidate,
+        0,
+    )
+    .unwrap_err();
     assert_eq!(err.code, ErrorCode::BadFormat);
     assert!(
         err.detail
@@ -416,7 +451,14 @@ fn a_failing_fetch_is_refused_not_ignored() {
         &r.lane,
         &["remote", "set-url", "origin", "/nonexistent/nowhere.git"],
     );
-    let err = require_current_base(&r.lane, "origin", "dev", &candidate, 30).unwrap_err();
+    let err = require_current_base(
+        &r.lane,
+        &gear_app::origin::Origin::default(),
+        "dev",
+        &candidate,
+        30,
+    )
+    .unwrap_err();
     assert_eq!(err.code, ErrorCode::BadFormat);
     assert!(
         err.detail.contains("cannot fetch origin/dev"),
@@ -437,7 +479,14 @@ fn a_failing_fetch_is_refused_not_ignored() {
 #[test]
 fn a_candidate_git_cannot_place_is_refused() {
     let r = repos();
-    let err = require_current_base(&r.lane, "origin", "dev", "no-such-commit", 30).unwrap_err();
+    let err = require_current_base(
+        &r.lane,
+        &gear_app::origin::Origin::default(),
+        "dev",
+        "no-such-commit",
+        30,
+    )
+    .unwrap_err();
     assert_eq!(err.code, ErrorCode::BadFormat);
     assert!(err.detail.contains("cannot check"), "{}", err.detail);
 }
@@ -453,7 +502,14 @@ fn the_integration_branch_is_fetched_through_the_projects_remote() {
     // `remote = "upstream"` would have it.
     git(&r.lane, &["remote", "rename", "origin", "upstream"]);
 
-    require_current_base(&r.lane, "upstream", "dev", &candidate, 30).unwrap();
+    require_current_base(
+        &r.lane,
+        &gear_app::origin::Origin::Remote("upstream".into()),
+        "dev",
+        &candidate,
+        30,
+    )
+    .unwrap();
     assert!(
         r.lane.join(".git/refs/remotes/upstream/dev").exists(),
         "the fetch wrote the given remote's tracking ref"
@@ -461,7 +517,14 @@ fn the_integration_branch_is_fetched_through_the_projects_remote() {
 
     // A remote that is not there names no remote branch: the hand-in is
     // refused, never accepted unchecked.
-    let err = require_current_base(&r.lane, "origin", "dev", &candidate, 30).unwrap_err();
+    let err = require_current_base(
+        &r.lane,
+        &gear_app::origin::Origin::default(),
+        "dev",
+        &candidate,
+        30,
+    )
+    .unwrap_err();
     assert_eq!(err.code, ErrorCode::BadFormat);
     assert!(
         err.detail.contains("cannot fetch origin/dev"),
@@ -857,7 +920,14 @@ fn a_restricted_fetch_refspec_cannot_hide_a_stale_candidate() {
     // The strict rule (no window): the candidate does not contain the tip the
     // remote has, so it is refused (T-221: with a window a base that moved
     // only just is accepted).
-    let err = require_current_base(&r.lane, "origin", "dev", &stale, 0).unwrap_err();
+    let err = require_current_base(
+        &r.lane,
+        &gear_app::origin::Origin::default(),
+        "dev",
+        &stale,
+        0,
+    )
+    .unwrap_err();
     assert_eq!(err.code, ErrorCode::BadFormat);
     assert!(
         err.detail.contains("merge origin/dev into your branch"),
@@ -874,7 +944,14 @@ fn a_deleted_remote_integration_branch_is_refused() {
     let candidate = r.candidate("heat/t1", "origin/dev", "my work");
     unpublish(&r.origin, "dev");
 
-    let err = require_current_base(&r.lane, "origin", "dev", &candidate, 30).unwrap_err();
+    let err = require_current_base(
+        &r.lane,
+        &gear_app::origin::Origin::default(),
+        "dev",
+        &candidate,
+        30,
+    )
+    .unwrap_err();
     assert_eq!(err.code, ErrorCode::BadFormat);
     assert!(
         err.detail.contains("cannot fetch origin/dev"),
@@ -940,7 +1017,14 @@ fn a_long_multibyte_fetch_failure_is_a_bad_format_not_a_panic() {
     );
     git(&r.lane, &["remote", "set-url", "origin", &remote]);
 
-    let err = require_current_base(&r.lane, "origin", "dev", &candidate, 30).unwrap_err();
+    let err = require_current_base(
+        &r.lane,
+        &gear_app::origin::Origin::default(),
+        "dev",
+        &candidate,
+        30,
+    )
+    .unwrap_err();
     assert_eq!(err.code, ErrorCode::BadFormat);
     assert!(
         err.detail.contains("cannot fetch origin/dev"),
@@ -1530,7 +1614,14 @@ fn a_task_base_is_the_branch_its_hand_in_is_checked_against() {
 
     // The lane's integration branch would refuse this hand-in: the candidate
     // does not contain the `dev` that moved on.
-    let refused = require_current_base(&r.lane, "origin", "dev", &candidate, 0).unwrap_err();
+    let refused = require_current_base(
+        &r.lane,
+        &gear_app::origin::Origin::default(),
+        "dev",
+        &candidate,
+        0,
+    )
+    .unwrap_err();
     assert_eq!(refused.code, ErrorCode::BadFormat, "{}", refused.detail);
 
     // Against the task's base it is accepted and stored.

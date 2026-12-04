@@ -247,8 +247,7 @@ fn send_inner(
                         if let Ok(config) = crate::config::latest(store, &ctx.project) {
                             if let Some(configured) = config.lanes.iter().find(|l| l.name == lane) {
                                 if !configured.owns.is_empty() {
-                                    let base =
-                                        conventions.remote.branch_ref(&gate.integration);
+                                    let base = conventions.remote.branch_ref(&gate.integration);
                                     if let Some(files) =
                                         crate::base::changed_files(&gate.worktree, &base, candidate)
                                     {

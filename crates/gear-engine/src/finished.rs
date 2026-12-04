@@ -872,7 +872,12 @@ fn records_step(
     let theirs = origin.short(branch);
     if merge::git(
         &dir,
-        &["rev-parse", "--verify", "--quiet", &origin.branch_ref(branch)],
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &origin.branch_ref(branch),
+        ],
     )
     .is_err()
     {
@@ -1002,8 +1007,12 @@ fn records_step(
     // Local mode moves the local integration branch, guarded: never one a
     // person has checked out, never past a merge that landed meanwhile.
     let pushed = match origin.name() {
-        Some(name) => git(&["push", name, &format!("HEAD:refs/heads/{}", repo.integration)])
-            .map(|_| ()),
+        Some(name) => git(&[
+            "push",
+            name,
+            &format!("HEAD:refs/heads/{}", repo.integration),
+        ])
+        .map(|_| ()),
         None => gear_app::origin::move_branch(work, &repo.integration, "HEAD"),
     };
     if let Err(error) = pushed {
@@ -1215,7 +1224,10 @@ fn remove_worktree(repo: &str, origin: &Origin, worktree: &ProjectWorktree) -> R
     let rev = worktree.branch.as_deref().unwrap_or("HEAD");
     if origin.is_local() {
         let own = format!("--exclude=refs/heads/{rev}");
-        let count = merge::git(dir, &["rev-list", "--count", rev, "--not", &own, "--branches"])?;
+        let count = merge::git(
+            dir,
+            &["rev-list", "--count", rev, "--not", &own, "--branches"],
+        )?;
         if count.trim() != "0" {
             return Err("commits on no other branch".to_string());
         }

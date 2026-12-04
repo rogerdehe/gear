@@ -48,6 +48,12 @@ impl From<String> for Origin {
     }
 }
 
+impl From<&str> for Origin {
+    fn from(name: &str) -> Self {
+        Origin::from_name(name)
+    }
+}
+
 impl Origin {
     /// The origin a config value names: `""` is local mode, anything else a
     /// remote of that name.
@@ -81,6 +87,15 @@ impl Origin {
     /// local repository".
     pub fn label(&self) -> &str {
         self.name().unwrap_or("the local repository")
+    }
+
+    /// What a seat does with its work before it stops: `commit and push`, or
+    /// `commit` in local mode, where nothing is pushed.
+    pub fn commit_and_push(&self) -> &'static str {
+        match self {
+            Origin::Remote(_) => "commit and push",
+            Origin::Local => "commit",
+        }
     }
 
     /// The prefix of every branch ref: `refs/remotes/<remote>/` or
@@ -127,10 +142,11 @@ impl Origin {
         self.fetch(dir, &["--quiet"], &[&spec])
     }
 
-    /// Fetch every branch into its tracking ref; nothing in local mode.
+    /// Fetch every branch into its tracking ref, pruning the ones the remote
+    /// deleted; nothing in local mode.
     pub fn fetch_all(&self, dir: &Path) -> Result<(), String> {
         let spec = format!("+refs/heads/*:{}*", self.ref_prefix());
-        self.fetch(dir, &["--quiet"], &[&spec])
+        self.fetch(dir, &["--prune"], &[&spec])
     }
 
     /// The commit `branch` is at, as `dir` sees it now (no fetch); `None` when
@@ -176,7 +192,10 @@ impl Origin {
 /// error names the worktree and the command a person runs there. `dir`'s own
 /// checkout of the branch moves only when it already stands on `new`.
 pub fn move_branch(dir: &Path, branch: &str, new: &str) -> Result<(), String> {
-    let new = run(dir, &["rev-parse", "--verify", &format!("{new}^{{commit}}")])?;
+    let new = run(
+        dir,
+        &["rev-parse", "--verify", &format!("{new}^{{commit}}")],
+    )?;
     guard_checkout(dir, branch, &new)?;
     let reference = format!("refs/heads/{branch}");
     let old = run(
@@ -226,12 +245,10 @@ pub fn delete_branch(dir: &Path, branch: &str) -> Result<(), String> {
         ));
     }
     let reference = format!("refs/heads/{branch}");
-    let Some(old) = run(
-        dir,
-        &["rev-parse", "--verify", "--quiet", &reference],
-    )
-    .ok()
-    .filter(|sha| !sha.is_empty()) else {
+    let Some(old) = run(dir, &["rev-parse", "--verify", "--quiet", &reference])
+        .ok()
+        .filter(|sha| !sha.is_empty())
+    else {
         return Ok(());
     };
     run(dir, &["update-ref", "-d", &reference, &old]).map(|_| ())

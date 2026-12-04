@@ -3813,7 +3813,7 @@ fn merge_one_with_db(
         &[],
         // The fixtures name their remote `origin` (T-262).
         Target {
-            name: "origin",
+            origin: &Origin::default(),
             runner: &FetchRemote,
         },
         None,
@@ -4551,10 +4551,7 @@ fn prepare_merge(
             ) {
                 // Abort and leave the worktree exactly at the integration branch.
                 let _ = git(dir, &["merge", "--abort"]);
-                let _ = git(
-                    dir,
-                    &["reset", "--hard", &origin.short(&integration)],
-                );
+                let _ = git(dir, &["reset", "--hard", &origin.short(&integration)]);
                 probe.step("merge");
                 return Err(Step::Failed(Failed::stuck(format!(
                     "conflict merging {target}: {reason}"
@@ -12439,7 +12436,7 @@ gate = "{gate}"
         let heads = git(&work, &["ls-remote", "--heads", "origin"]).unwrap();
         let found = task_branches(&mut store, "p", &config, &tasks, &repo, &heads).unwrap();
         let remote = Target {
-            name: "origin",
+            origin: &Origin::default(),
             runner: &GitRemote,
         };
         let dev = git(&work, &["rev-parse", "dev"]).unwrap();
@@ -12593,7 +12590,7 @@ gate = "{gate}"
         let found = task_branches(&mut store, "p", &config, &tasks, &repo, &heads).unwrap();
         let dev = git(&work, &["rev-parse", "dev"]).unwrap();
         let remote = Target {
-            name: "origin",
+            origin: &Origin::default(),
             runner: &GitRemote,
         };
         sweep_in(
@@ -12735,7 +12732,7 @@ gate = "{gate}"
         let found = task_branches(&mut store, "p", &config, &tasks, &repo, &heads).unwrap();
         let dev = git(&work, &["rev-parse", "dev"]).unwrap();
         let remote = Target {
-            name: "origin",
+            origin: &Origin::default(),
             runner: &GitRemote,
         };
         sweep_in(
@@ -12834,7 +12831,7 @@ gate = "{gate}"
         let tasks = store.read(|tx| tx.tasks_of_project("p")).unwrap();
         let repo = config.repo_of_task(&tasks[0]);
         let remote = Target {
-            name: "origin",
+            origin: &Origin::default(),
             runner: &GitRemote,
         };
         let sweep = |store: &mut Store, at: Ts| {
@@ -12914,7 +12911,7 @@ gate = "{gate}"
             .unwrap();
         let config = gear_app::config::parse(&config_text_in("true", &work)).unwrap();
         let remote = Target {
-            name: "origin",
+            origin: &Origin::default(),
             runner: &GitRemote,
         };
         let dev = git(&work, &["rev-parse", "dev"]).unwrap();
@@ -13006,7 +13003,7 @@ gate = "{gate}"
             let tasks = store.read(|tx| tx.tasks_of_project("p")).unwrap();
             let repo = config.repo_of_task(&tasks[0]);
             let remote = Target {
-                name: "origin",
+                origin: &Origin::default(),
                 runner: &GitRemote,
             };
             let heads = git(&work, &["ls-remote", "--heads", "origin"]).unwrap();
@@ -14046,7 +14043,7 @@ gate = "{gate}"
             &lock_of(worktree)?,
             &[],
             Target {
-                name: remote_name,
+                origin: &Origin::from_name(remote_name),
                 runner: remote,
             },
             wait,
@@ -18219,15 +18216,15 @@ gate = "{project_gate}"
     #[test]
     fn the_branch_list_command_names_the_task_prefix() {
         assert_eq!(
-            branch_list_command("{lane}/t{n}", "origin"),
+            branch_list_command("{lane}/t{n}", &Origin::default()),
             "git branch -r"
         );
         assert_eq!(
-            branch_list_command("heat/t{n}", "origin"),
+            branch_list_command("heat/t{n}", &Origin::default()),
             "git branch -r --list 'origin/heat/t*'"
         );
         assert_eq!(
-            branch_list_command("heat/t", "origin"),
+            branch_list_command("heat/t", &Origin::default()),
             "git branch -r --list 'origin/heat/t*'"
         );
     }
@@ -18343,7 +18340,7 @@ gate = "{project_gate}"
         let heads = git(&work, &["ls-remote", "--heads", "origin"]).unwrap();
         let found = task_branches(&mut store, "p", &config, &tasks, &repo, &heads).unwrap();
         let remote = Target {
-            name: "origin",
+            origin: &Origin::default(),
             runner: &GitRemote,
         };
         let dev = git(&work, &["rev-parse", "dev"]).unwrap();

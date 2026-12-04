@@ -1370,11 +1370,7 @@ fn start_direction_checks(
             let Ok(base) = review_git(
                 cfg.review_git.as_ref(),
                 &repo.path,
-                &[
-                    "merge-base",
-                    &remote.short(&repo.integration),
-                    &sha,
-                ],
+                &["merge-base", &remote.short(&repo.integration), &sha],
             ) else {
                 continue;
             };
@@ -2586,15 +2582,15 @@ pub(crate) fn branch_tips(
     remote: &gear_app::origin::Origin,
 ) -> std::collections::HashMap<String, (String, Ts)> {
     let mut tips = std::collections::HashMap::new();
-    let format = "--format=%(refname) %(objectname) %(committerdate:unix)";
-    let prefix = remote.ref_prefix();
+    let format = "--format=%(refname:short) %(objectname) %(committerdate:unix)";
     let Ok(listing) = review_git(
         cfg.review_git.as_ref(),
         repo,
-        &["for-each-ref", format, &prefix],
+        &["for-each-ref", format, &remote.ref_prefix()],
     ) else {
         return tips;
     };
+    let prefix = remote.short("");
     for line in listing.lines() {
         let mut fields = line.split_whitespace();
         let (Some(name), Some(sha), Some(at)) = (fields.next(), fields.next(), fields.next())
@@ -2602,8 +2598,8 @@ pub(crate) fn branch_tips(
             continue;
         };
         let Ok(at) = at.parse::<Ts>() else { continue };
-        // The full ref names the branch after the prefix; the callers name
-        // the branch alone.
+        // `refname:short` names a remote branch as `<remote>/<branch>` (a
+        // local one as `<branch>`); the callers name the branch alone.
         let Some(branch) = name.strip_prefix(prefix.as_str()) else {
             continue;
         };
@@ -7183,7 +7179,7 @@ review = [{ model = "gpt-6.1-sol", cli = "codex", args = ["-c", "model_reasoning
         std::fs::write(work.join("one"), "two").unwrap();
         sh(&work, "git checkout -q -b heat/t1 && git add -A && git -c user.name=a -c user.email=a@b commit -qm two");
         publish(&work, "heat/t1");
-        let tips = branch_tips(&cfg(), work.to_str().unwrap(), "origin");
+        let tips = branch_tips(&cfg(), work.to_str().unwrap(), &Origin::default());
         for branch in ["dev", "heat/t1"] {
             let sha = sh(
                 &work,
@@ -8997,7 +8993,7 @@ review = [{ model = "gpt-6.1-sol", cli = "codex", args = ["-c", "model_reasoning
             &seat,
             "/repo",
             "/fake-review-worktree",
-            "origin",
+            &Origin::default(),
             "direction/t-1",
             &task,
             true,
@@ -9011,7 +9007,7 @@ review = [{ model = "gpt-6.1-sol", cli = "codex", args = ["-c", "model_reasoning
             &seat,
             "/repo",
             "/fake-review-worktree",
-            "origin",
+            &Origin::default(),
             "review/t1",
             &task,
             false,
@@ -9094,7 +9090,7 @@ review = [{ model = "gpt-6.1-sol", cli = "codex", args = ["-c", "model_reasoning
             "p",
             work.to_str().unwrap(),
             new.to_str().unwrap(),
-            "origin",
+            &Origin::default(),
             "review/t1",
             &task,
             false,
@@ -9110,7 +9106,7 @@ review = [{ model = "gpt-6.1-sol", cli = "codex", args = ["-c", "model_reasoning
             "p",
             work.to_str().unwrap(),
             new.to_str().unwrap(),
-            "origin",
+            &Origin::default(),
             "review/t1",
             &task,
             false,
@@ -9188,7 +9184,7 @@ review = [{ model = "gpt-6.1-sol", cli = "codex", args = ["-c", "model_reasoning
             "p",
             work.to_str().unwrap(),
             seat.to_str().unwrap(),
-            "origin",
+            &Origin::default(),
             "review/t1",
             &task,
             false,
@@ -9268,7 +9264,7 @@ review = [{ model = "gpt-6.1-sol", cli = "codex", args = ["-c", "model_reasoning
             &seat_row,
             work.to_str().unwrap(),
             seat.to_str().unwrap(),
-            "origin",
+            &Origin::default(),
             "review/t1",
             &task,
             false,
@@ -9315,7 +9311,7 @@ review = [{ model = "gpt-6.1-sol", cli = "codex", args = ["-c", "model_reasoning
             "p",
             path,
             path,
-            "origin",
+            &Origin::default(),
             "review/t1",
             &task,
             false,
@@ -9397,7 +9393,7 @@ review = [{ model = "gpt-6.1-sol", cli = "codex", args = ["-c", "model_reasoning
             "p",
             work.to_str().unwrap(),
             seat.to_str().unwrap(),
-            "origin",
+            &Origin::default(),
             "review/t1",
             &task,
             false,

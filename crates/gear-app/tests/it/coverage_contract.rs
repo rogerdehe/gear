@@ -210,8 +210,11 @@ fn the_check_gets_the_repo_and_the_remote() {
         &env("captain", CAP_PANE),
         Some(&fp(CAP_PANE, "codex")),
         &|repo, remote, sha| {
-            seen.borrow_mut()
-                .push((repo.path.clone(), remote.to_string(), sha.to_string()));
+            seen.borrow_mut().push((
+                repo.path.clone(),
+                remote.as_config().to_string(),
+                sha.to_string(),
+            ));
             true
         },
     )

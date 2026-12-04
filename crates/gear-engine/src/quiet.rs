@@ -182,7 +182,11 @@ fn alarm(
     let Some(captain) = tx.captain_of(&seat.project)? else {
         return Ok(());
     };
-    let event = if local_mode(tx, seat) { "commit" } else { "push" };
+    let event = if local_mode(tx, seat) {
+        "commit"
+    } else {
+        "push"
+    };
     let body = format!(
         "lane {}: task {}: no {event} to {branch} for {minutes} min, and no word to the captain within {reply} min of being asked why. This lane is in trouble: look at its pane and act (answer its question, cut the task, or restart it).",
         seat.name, attempt.task

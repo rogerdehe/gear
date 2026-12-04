@@ -118,7 +118,14 @@ fn idle_lane_is_assigned_and_delivered() {
     assert_eq!(
         ops[0].payload["text"],
         gear_store::with_seat_command(
-            &first_attempt_text("T-7", 1, "heat/t7", "origin", "dev", "`gear --show T-7`"),
+            &first_attempt_text(
+                "T-7",
+                1,
+                "heat/t7",
+                &gear_app::origin::Origin::default(),
+                "dev",
+                "`gear --show T-7`"
+            ),
             "gear --session sess --pane w1:p2"
         )
         .as_str()

@@ -1499,7 +1499,9 @@ fn cmd_admin_init(
             )
         })?;
         if let Ok(parsed) = gear_app::config::parse(&text) {
-            if before.as_ref().map(|before| &before.conventions.integration)
+            if before
+                .as_ref()
+                .map(|before| &before.conventions.integration)
                 != Some(&parsed.conventions.integration)
             {
                 eprintln!(
@@ -4251,8 +4253,14 @@ fn hand_in_reply(
     let conventions = gear_app::config::conventions_or_default(store, &project).unwrap_or_default();
     let branch =
         store.read(|tx| gear_app::base::task_branch_of(tx, &conventions, &project, &lane, task))?;
+    // Local mode: nothing is pushed, so it is a commit the lane must not add.
+    let verb = if conventions.remote.is_local() {
+        "commit"
+    } else {
+        "push"
+    };
     Ok(Some(format!(
-        "Handed in. End your turn: the next task comes by itself; do not push to {branch} again."
+        "Handed in. End your turn: the next task comes by itself; do not {verb} to {branch} again."
     )))
 }
 

@@ -241,16 +241,18 @@ fn notice(
         return Ok(());
     }
     let end_clock = gear_board::idle::clock(end);
+    // Local mode: nothing is pushed.
+    let save = config.conventions.remote.commit_and_push();
     let body = match hours
         .then(|| gear_app::config::hours_next_start(config, now))
         .flatten()
     {
         Some(start) => format!(
-            "Working hours end at {end_clock}: commit and push your work now, hand in if it is done, then end your turn. Your worktree and session are kept; you continue at {}.",
+            "Working hours end at {end_clock}: {save} your work now, hand in if it is done, then end your turn. Your worktree and session are kept; you continue at {}.",
             gear_board::idle::clock(start)
         ),
         None => format!(
-            "Working hours end at {end_clock}: commit and push your work now, hand in if it is done, then end your turn. Your worktree and session are kept."
+            "Working hours end at {end_clock}: {save} your work now, hand in if it is done, then end your turn. Your worktree and session are kept."
         ),
     };
     let seats = store.read(|tx| tx.seats_of_project(project))?;

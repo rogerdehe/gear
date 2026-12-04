@@ -251,7 +251,13 @@ mod tests {
         let (_dir, path) = repo("rename");
         git(&path, &["branch", "p/hull/home"]).unwrap();
 
-        let settled = settle(&path, "p/hull/home", "p/hull/M2", "origin").unwrap();
+        let settled = settle(
+            &path,
+            "p/hull/home",
+            "p/hull/M2",
+            &crate::origin::Origin::default(),
+        )
+        .unwrap();
         assert!(
             matches!(&settled, Settled::Renamed { old, new, .. } if old == "p/hull/home" && new == "p/hull/M2"),
             "{settled:?}"
@@ -272,7 +278,13 @@ mod tests {
         let (_dir, path) = repo("foreign");
         git(&path, &["branch", "p/hull"]).unwrap();
         // The seat's branch is another one: `p/hull` is not its old name.
-        let error = settle(&path, "p/hull/home", "p/hull/M2", "origin").unwrap_err();
+        let error = settle(
+            &path,
+            "p/hull/home",
+            "p/hull/M2",
+            &crate::origin::Origin::default(),
+        )
+        .unwrap_err();
         assert!(error.contains("p/hull"), "{error}");
         assert_eq!(
             git(&path, &["rev-parse", "--verify", "refs/heads/p/hull"]).is_ok(),
@@ -299,7 +311,13 @@ mod tests {
         )
         .unwrap();
 
-        let settled = settle(worktree.to_str().unwrap(), "p/hull", "p/hull/M2", "origin").unwrap();
+        let settled = settle(
+            worktree.to_str().unwrap(),
+            "p/hull",
+            "p/hull/M2",
+            &crate::origin::Origin::default(),
+        )
+        .unwrap();
         assert!(matches!(settled, Settled::Renamed { .. }), "{settled:?}");
         assert_eq!(
             git(&path, &["rev-parse", "--abbrev-ref", "HEAD"]),
@@ -318,11 +336,23 @@ mod tests {
     fn a_free_name_settles_nothing() {
         let (_dir, path) = repo("free");
         assert_eq!(
-            settle(&path, "p/hull/home", "p/hull/M2", "origin").unwrap(),
+            settle(
+                &path,
+                "p/hull/home",
+                "p/hull/M2",
+                &crate::origin::Origin::default()
+            )
+            .unwrap(),
             Settled::Free
         );
         assert_eq!(
-            settle(&path, "p/hull/home", "p/hull/home", "origin").unwrap(),
+            settle(
+                &path,
+                "p/hull/home",
+                "p/hull/home",
+                &crate::origin::Origin::default()
+            )
+            .unwrap(),
             Settled::Free
         );
     }

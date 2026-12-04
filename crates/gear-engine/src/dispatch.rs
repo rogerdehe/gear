@@ -921,7 +921,7 @@ fn porcelain_path(line: &str) -> Option<String> {
 
 /// The sentence a first packet gets when its worktree still holds earlier
 /// uncommitted work (T-291), or None when the record is not for this task.
-fn dirty_home_notice(value: &str, task: &str, branch: &str) -> Option<String> {
+fn dirty_home_notice(value: &str, task: &str, branch: &str, origin: &Origin) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(value).ok()?;
     if value["task"].as_str() != Some(task) {
         return None;
@@ -933,8 +933,13 @@ fn dirty_home_notice(value: &str, task: &str, branch: &str) -> Option<String> {
         .filter_map(|path| path.as_str())
         .collect::<Vec<_>>()
         .join(", ");
+    let push = if origin.is_local() {
+        ""
+    } else {
+        " and push it"
+    };
     Some(format!(
-        " Your worktree has uncommitted changes from earlier work ({count} paths: {paths}). Before you switch: commit them as a WIP commit on the branch they belong to and push it; never `git stash` (the stash is shared by every worktree of the repository) and never carry them into {branch}."
+        " Your worktree has uncommitted changes from earlier work ({count} paths: {paths}). Before you switch: commit them as a WIP commit on the branch they belong to{push}; never `git stash` (the stash is shared by every worktree of the repository) and never carry them into {branch}."
     ))
 }
 
@@ -1238,7 +1243,9 @@ pub fn intend_dispatch(
                 // branch sentence, and the record is spent.
                 if attempt.n == 1 {
                     if let Some(value) = tx.get_meta(&dirty_home_key(&seat.id))? {
-                        if let Some(notice) = dirty_home_notice(&value, task, &branch) {
+                        if let Some(notice) =
+                            dirty_home_notice(&value, task, &branch, &conventions.remote)
+                        {
                             insert_after_branch_sentence(&mut text, &branch, &notice);
                             tx.set_meta(&dirty_home_key(&seat.id), "")?;
                         }
@@ -1800,11 +1807,11 @@ mod tests {
     #[test]
     fn the_two_packet_writings() {
         assert_eq!(
-            first_attempt_text("T-1", 1, "heat/t1", "origin", "dev", "`gear --show T-1`"),
+            first_attempt_text("T-1", 1, "heat/t1", &Origin::default(), "dev", "`gear --show T-1`"),
             "New task T-1 (contract v1). Branch: heat/t1. Before you read any repository file, start it from the integration branch: git fetch origin && git switch -c heat/t1 origin/dev (if it exists already: git switch heat/t1). Run `gear` first (it records that you got this). Task packet: `gear --show T-1`. Read it before starting; report with gear send. After your result, end your turn: the next task comes when you are idle."
         );
         assert_eq!(
-            assign_text("T-1", 2, 1, "heat/t1", "origin", "`gear --show T-1`"),
+            assign_text("T-1", 2, 1, "heat/t1", &Origin::default(), "`gear --show T-1`"),
             "Rework T-1 attempt 2 (contract v1): the review failed your last attempt; what to fix is the Rework section at the top of your task packet. Branch: heat/t1. Before you change anything: git switch heat/t1 (your worktree may still be on the branch of the task you did last), then git pull --no-rebase origin heat/t1: the review is committed on it. Run `gear` first (it records that you got this). Task packet: `gear --show T-1`. Read it before starting; report with gear send. After your result, end your turn: the next task comes when you are idle."
         );
     }
@@ -1920,13 +1927,20 @@ mod tests {
     /// did last, and a rework was once committed there by mistake.
     #[test]
     fn a_rework_and_a_resume_say_how_to_get_onto_the_branch() {
-        let rework = assign_text("T-1", 2, 1, "heat/t1", "origin", "`gear --show T-1`");
+        let rework = assign_text(
+            "T-1",
+            2,
+            1,
+            "heat/t1",
+            &Origin::default(),
+            "`gear --show T-1`",
+        );
         let resume = resume_text(
             "T-1",
             2,
             1,
             "heat/t1",
-            "origin",
+            &Origin::default(),
             "trunk",
             "`gear --show T-1`",
         );
@@ -1957,7 +1971,7 @@ mod tests {
                 2,
                 1,
                 "heat/t1",
-                "origin",
+                &Origin::default(),
                 "trunk",
                 "`gear --show T-1`"
             ),
@@ -2129,7 +2143,14 @@ mod tests {
         assert_eq!(
             text,
             gear_store::with_seat_command(
-                &first_attempt_text("T-1", 1, "heat/t1", "origin", "trunk", "`gear --show T-1`"),
+                &first_attempt_text(
+                    "T-1",
+                    1,
+                    "heat/t1",
+                    &Origin::default(),
+                    "trunk",
+                    "`gear --show T-1`"
+                ),
                 "gear --session sess --pane w1:p2"
             )
         );
@@ -2556,7 +2577,14 @@ mod tests {
         assert_eq!(
             text,
             gear_store::with_seat_command(
-                &first_attempt_text("T-1", 1, "heat/t1", "origin", "trunk", "`gear --show T-1`"),
+                &first_attempt_text(
+                    "T-1",
+                    1,
+                    "heat/t1",
+                    &Origin::default(),
+                    "trunk",
+                    "`gear --show T-1`"
+                ),
                 "gear --session sess --pane w1:p2"
             )
         );
