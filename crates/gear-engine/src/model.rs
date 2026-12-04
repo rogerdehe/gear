@@ -41,6 +41,21 @@ pub(crate) fn role_chain<'a>(config: &'a ProjectConfig, lane_name: &str) -> Vec<
         .collect()
 }
 
+/// The CLI a model entry without `cli` must run on when its maker has only
+/// one: a Claude model runs in Claude Code, an OpenAI GPT model in Codex. A
+/// plain entry otherwise runs on the seat's own CLI; this keeps a plain
+/// `claude-…` entry in a Codex chain from starting a Codex that cannot run it
+/// (spider M1.1).
+pub(crate) fn plain_cli(model: &str) -> Option<&'static str> {
+    if model.starts_with("claude-") {
+        Some("claude")
+    } else if model.starts_with("gpt-") {
+        Some("codex")
+    } else {
+        None
+    }
+}
+
 /// The chain a reviewer runs on: `[models].review`, empty entries dropped
 /// (T-115). Its first entry is the reviewer's starting model, the next ones
 /// its quota fallbacks.

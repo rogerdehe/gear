@@ -244,7 +244,7 @@ pub fn tick(
 }
 
 /// The key of a round (the store's identity of one round).
-fn key_of(round: &gear_store::RoundRow) -> RoundKey {
+pub(crate) fn key_of(round: &gear_store::RoundRow) -> RoundKey {
     RoundKey {
         project: round.project.clone(),
         task: round.task.clone(),
@@ -254,7 +254,7 @@ fn key_of(round: &gear_store::RoundRow) -> RoundKey {
 }
 
 /// Record the owner of each session independently of the round's initial CLI.
-fn session_cli_key(key: &RoundKey, session: &str) -> String {
+pub(crate) fn session_cli_key(key: &RoundKey, session: &str) -> String {
     format!(
         "round-session-cli:{}",
         serde_json::json!([key.project, key.task, key.attempt, key.role, session])

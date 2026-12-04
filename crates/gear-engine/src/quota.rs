@@ -223,6 +223,19 @@ pub fn apply_quota_policy_with(
                     continue;
                 }
             }
+            // A quota that comes back before its reset (the user reset the
+            // account) ends the park now: a Codex footer that shows every
+            // window with quota left is that fact (spider M1.1: three lanes
+            // sat parked five hours on a quota that was back).
+            if profile.kind == "codex"
+                && obs
+                    .screen
+                    .as_deref()
+                    .and_then(codex_footer_has_quota)
+                    .unwrap_or(false)
+            {
+                end_park_early(store, &seat.id, now)?;
+            }
             // §9.2: a wait the source decided (a spent window, a provider
             // error, an unreadable source) ends at its own time: the seat
             // continues in the same session.
@@ -764,6 +777,7 @@ fn change_model(
         .map(|lane| lane.kind.as_str());
     let target_cli = entry
         .cli()
+        .or(crate::model::plain_cli(entry.model()))
         .or(default_cli)
         .map(str::to_string)
         .or(current_cli.clone());
@@ -974,6 +988,14 @@ fn restart_target(
         crate::model::role_chain(config, &seat.name)
     };
     let entry = chain.iter().find(|entry| entry.model() == model).copied();
+    // The entry's own CLI runs its model (a Codex seat falling back to a
+    // Claude model starts Claude Code, never a Codex asked for a Claude
+    // model); a plain entry takes its maker's CLI, else the seat's.
+    let cli = entry
+        .and_then(|entry| entry.cli())
+        .or(crate::model::plain_cli(model))
+        .map(str::to_string)
+        .unwrap_or(cli);
     Ok(ModelEntry::Entry(gear_app::config::ModelSpec {
         model: model.to_string(),
         cli: Some(cli),
@@ -1190,6 +1212,45 @@ pub(crate) fn flag_and_alert(
         tx.set_seat_state(&seat.id, SeatState::NeedsCheck, Some(reason), now)?;
         insert_alert(tx, project, &row, reason, now)
     })
+}
+
+/// Whether a Codex footer says every quota window has some left: the last
+/// screen line with `N% left` segments (`5h 40% left · weekly 99% left`).
+/// `None` when no such line is on the screen.
+pub(crate) fn codex_footer_has_quota(screen: &str) -> Option<bool> {
+    let line = screen.lines().rev().find(|line| line.contains("% left"))?;
+    let mut lefts = Vec::new();
+    let mut rest = line;
+    while let Some(at) = rest.find("% left") {
+        let digits: String = rest[..at]
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if let Ok(left) = digits.parse::<u32>() {
+            lefts.push(left);
+        }
+        rest = &rest[at + "% left".len()..];
+    }
+    (!lefts.is_empty()).then(|| lefts.iter().all(|left| *left > 0))
+}
+
+/// End a quota park now: its deadline and its wait move to `now`, so this
+/// tick's wake steps bring the lane back.
+fn end_park_early(store: &mut Store, seat: &str, now: Ts) -> GearResult<()> {
+    if parked_until(store, seat)?.is_some_and(|until| until > now) {
+        meta_set(store, &meta_key("resume", seat), &now.to_string())?;
+    }
+    if let Some(mut wait) = load_wait(store, seat)? {
+        if wait.kind == "quota" && wait.until > now {
+            wait.until = now;
+            store.write(|tx| write_wait(tx, seat, &wait))?;
+        }
+    }
+    Ok(())
 }
 
 /// The reset deadline of a parked lane, if it was parked on quota.
@@ -3629,6 +3690,39 @@ quota_reset_h = {reset_h}
     /// pane is split for it, that CLI starts there with the arguments of its
     /// chain entry, the seat is rebound to the new pane and the lane gets one
     /// Continue. The old agent keeps its pane (T-605 exits it).
+    #[test]
+    fn a_plain_entry_of_another_maker_starts_on_that_makers_cli() {
+        // spider M1.1: a plain `claude-…` entry in a Codex chain started a
+        // Codex asked for a Claude model. A plain entry whose maker has one
+        // CLI runs there: here a plain GPT model after an OpenCode model
+        // starts Codex, not OpenCode.
+        let mut store = world(&config(
+            r#""minimax-cn/MiniMax-M3.1-Flash", "gpt-6.1-sol""#,
+            "fallback",
+        ));
+        let mut herdr = herdr_with_quota();
+        tick_quota(&mut store, &mut herdr, true, T0 + 10);
+        tick_quota(&mut store, &mut herdr, true, T0 + 20);
+        let starts = agent_starts(&herdr);
+        assert_eq!(starts.len(), 1, "{starts:?}");
+        assert_eq!(starts[0].0, "codex", "the maker's CLI");
+    }
+
+    #[test]
+    fn a_codex_footer_with_quota_left_is_read() {
+        assert_eq!(
+            codex_footer_has_quota(
+                "x\n  GPT-6-Sol medium · T-1 · Context 63% used · weekly 99% left\n"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            codex_footer_has_quota("  GPT-6-Sol · 5h 0% left · weekly 40% left"),
+            Some(false)
+        );
+        assert_eq!(codex_footer_has_quota("no footer here"), None);
+    }
+
     #[test]
     fn a_quota_stop_restarts_the_lane_on_another_cli() {
         let mut store = world(&config(
