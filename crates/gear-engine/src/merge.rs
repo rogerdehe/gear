@@ -4377,8 +4377,17 @@ fn prepare_merge(
     // branch, the task branch alone, which holds both.
     let mut merges: Vec<(String, String)> = Vec::new();
     if has_review {
-        if !already {
-            merges.push((sha.clone(), sha.clone()));
+        // The lane's report committed on the task branch after the hand-in
+        // merges with the reviewed work, here too (toylocal M2: the reviewer's
+        // own `review/t<n>` branch made this path, the report stayed on the
+        // task branch, and the sweep then deleted it as reports only).
+        let carried = task_tip
+            .as_deref()
+            .filter(|tip| reports_past(dir, &sha, tip, &base_ref, &repo.voyage_dir, &op.project));
+        match carried {
+            Some(tip) => merges.push((tip.to_string(), task_ref.clone())),
+            None if !already => merges.push((sha.clone(), sha.clone())),
+            None => {}
         }
         merges.push((review_ref.clone(), review_ref.clone()));
     } else if !mechanical {
@@ -5900,6 +5909,53 @@ fn changed_paths(
 /// lie under the project's voyage folder (`[conventions].voyage_dir` with
 /// `{project}` filled and `{milestone}` any folder), and a merge that changes
 /// nothing at all is not a report-only merge.
+/// Whether `tip` is the candidate `sha` plus commits that write only the
+/// voyage's records (a lane's report after the hand-in): the integration
+/// branch's own commits a merged-in base brought are left out.
+fn reports_past(
+    dir: &Path,
+    sha: &str,
+    tip: &str,
+    base_ref: &str,
+    voyage_dir: &str,
+    project: &str,
+) -> bool {
+    if tip == sha || git(dir, &["merge-base", "--is-ancestor", sha, tip]).is_err() {
+        return false;
+    }
+    let range = format!("{sha}..{tip}");
+    let Ok(log) = git(
+        dir,
+        &[
+            "log",
+            "--no-merges",
+            "--format=%H",
+            &range,
+            "--not",
+            base_ref,
+        ],
+    ) else {
+        return false;
+    };
+    let commits: Vec<&str> = log
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    !commits.is_empty()
+        && commits.iter().all(|commit| {
+            git(
+                dir,
+                &["diff-tree", "--no-commit-id", "--name-only", "-r", commit],
+            )
+            .map(|paths| {
+                let paths: Vec<String> = paths.lines().map(str::to_string).collect();
+                reports_only(&paths, voyage_dir, project)
+            })
+            .unwrap_or(false)
+        })
+}
+
 fn reports_only(paths: &[String], voyage_dir: &str, project: &str) -> bool {
     !paths.is_empty()
         && paths
@@ -16368,6 +16424,37 @@ gate = "{project_gate}"
 
         assert!(merged.is_ok(), "{merged:?}");
         assert!(scratch.dev_has_task_commit());
+    }
+
+    /// toylocal M2: with a review branch of its own, the lane's report
+    /// committed on the task branch after the hand-in still reaches the
+    /// integration branch (it was left on the task branch, which the sweep
+    /// then deleted).
+    #[test]
+    fn a_report_after_the_candidate_merges_beside_a_review_branch() {
+        let scratch = Scratch::new("task-branch-report-review-branch");
+        let worktree = scratch.merge_worktree();
+        let candidate = scratch.head_of("heat/t5");
+        sh(
+            &scratch.work,
+            "git switch -q heat/t5 \
+             && mkdir -p gear/p/voyages/M1/reports && echo w > gear/p/voyages/M1/reports/T-5.md \
+             && git add -A && git -c user.name=a -c user.email=a@b commit -qm 'T-5: report'",
+        );
+        publish(&scratch.work, "heat/t5");
+
+        let merged = merge_one(&worktree, &repo_with_voyage_dir("true"), &op(&candidate));
+
+        assert!(merged.is_ok(), "{merged:?}");
+        assert!(scratch.dev_has_task_commit());
+        assert_eq!(
+            sh(
+                &scratch.root,
+                "git -C origin.git show dev:gear/p/voyages/M1/reports/T-5.md"
+            )
+            .trim(),
+            "w"
+        );
     }
 
     /// A feature's integration task merges the member work GEAR merged into

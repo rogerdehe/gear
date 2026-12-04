@@ -326,7 +326,7 @@ pub fn reclaim(
                 }
                 continue;
             }
-            match remove_worktree(&repo.path, project, &config, &worktree) {
+            match remove_worktree(&repo.path, project, &config, &milestone, &worktree) {
                 Ok(()) => {}
                 Err(reason) => {
                     // A worktree left for its reason (uncommitted changes,
@@ -433,7 +433,7 @@ pub fn reclaim(
         }
         // The release and staging branches outlive every voyage.
         let keep = [repo.release.as_str(), config.conventions.staging.as_str()];
-        for branch in project_branches(&repo.path, &config.conventions.remote, project) {
+        for branch in project_branches(&repo.path, &config.conventions.remote) {
             // The integration branch is never deleted (see below).
             if branch.name == repo.integration {
                 continue;
@@ -1226,6 +1226,7 @@ fn remove_worktree(
     repo: &str,
     project: &str,
     config: &ProjectConfig,
+    milestone: &str,
     worktree: &ProjectWorktree,
 ) -> Result<(), String> {
     let origin = &config.conventions.remote;
@@ -1259,9 +1260,30 @@ fn remove_worktree(
         .as_deref()
         .or(by_branch.as_deref())
         .is_some_and(|rest| !people(rest));
-    if untracked_only && !gear_only {
+    // A lane of the landed voyage (`<project>-<lane>-<voyage>`) may have left
+    // a file it meant to keep: its untracked files go into a stash named for
+    // the worktree, so nothing is lost and the landing needs no hand cleanup
+    // (toylocal M2: a lane worktree holding only `__pycache__/` stayed). A
+    // captain's worktree is never touched: the next voyage's home holds its
+    // uncommitted config (Lawrence M-2692).
+    let voyage = milestone.to_lowercase();
+    let landed_lane = by_name.as_deref().is_some_and(|rest| {
+        config
+            .lanes
+            .iter()
+            .any(|lane| rest == format!("{}-{voyage}", lane.name))
+    });
+    if untracked_only && !gear_only && !landed_lane {
         let names: Vec<&str> = lines.iter().take(3).map(|l| l[2..].trim()).collect();
         return Err(format!("untracked files only: {}", names.join(", ")));
+    }
+    if untracked_only && landed_lane {
+        let message = format!("gear: untracked files of {} at the landing", worktree.path);
+        merge::git(
+            dir,
+            &["stash", "push", "--include-untracked", "-m", &message],
+        )
+        .map_err(|reason| format!("untracked files could not be stashed: {reason}"))?;
     }
     if !lines.is_empty() && !untracked_only {
         return Err("uncommitted changes".to_string());
@@ -1402,25 +1424,23 @@ fn upcoming_voyage(template: &str, project: &str, branch: &str) -> Option<String
     (!voyage.is_empty() && !voyage.contains('/')).then(|| voyage.to_string())
 }
 
-/// The project's branches on the remote (`<project>/…`), named with their tip:
-/// a landed voyage keeps none, the captain's home included.
-fn project_branches(repo: &str, remote: &Origin, project: &str) -> Vec<ProjectBranch> {
+/// The branches on the remote, named with their tip: a landed voyage keeps
+/// none of those GEAR made, the captain's home included. Every branch is
+/// listed, not only `<project>/…`: a project's templates may name no project
+/// (`{lane}/t{n}`, toylocal M2), and `gear_made_branch` decides which are
+/// GEAR's.
+fn project_branches(repo: &str, remote: &Origin) -> Vec<ProjectBranch> {
     // Local mode: the local branches, in the same `<sha> <ref>` lines.
     let listed = match remote.name() {
         Some(remote) => std::process::Command::new("git")
-            .args([
-                "ls-remote",
-                "--heads",
-                remote,
-                &format!("refs/heads/{project}/*"),
-            ])
+            .args(["ls-remote", "--heads", remote])
             .current_dir(repo)
             .output(),
         None => std::process::Command::new("git")
             .args([
                 "for-each-ref",
                 "--format=%(objectname) %(refname)",
-                &format!("refs/heads/{project}/"),
+                "refs/heads/",
             ])
             .current_dir(repo)
             .output(),
@@ -2662,6 +2682,55 @@ merge_method = "merge"
         assert!(
             items.iter().all(|item| !item.body.contains("worktree")),
             "{items:?}"
+        );
+    }
+
+    /// toylocal M2: a lane worktree holding only untracked files is removed
+    /// at the landing; its files are kept in a stash named for it.
+    #[test]
+    fn a_lane_worktree_with_untracked_files_only_is_stashed_and_removed() {
+        let mut landed = Landed::new("lane-untracked");
+        let lane = landed.root.path().join("p-hull-m1");
+        sh(
+            &landed.work,
+            &format!(
+                "git worktree add -q -b lane-t9 {} origin/dev",
+                lane.display()
+            ),
+        );
+        std::fs::create_dir_all(lane.join("__pycache__")).unwrap();
+        std::fs::write(lane.join("__pycache__/calc.pyc"), "x").unwrap();
+        landed.reclaim(NOW + 600);
+        assert!(!lane.exists(), "the lane worktree is removed");
+        let stashes = sh(&landed.work, "git stash list");
+        assert!(
+            stashes.contains("gear: untracked files of") && stashes.contains("p-hull-m1"),
+            "{stashes}"
+        );
+    }
+
+    /// toylocal M2: a task branch from a template that names no project
+    /// (`{lane}/t{n}`), all on the integration branch, is deleted too.
+    #[test]
+    fn a_task_branch_without_the_project_in_its_name_is_deleted() {
+        let mut landed = Landed::new("no-project-prefix");
+        landed
+            .store
+            .write(|tx| {
+                let mut project = tx.get_project("p")?.unwrap();
+                project.config_toml = project.config_toml.replace(
+                    "task_branch = \"{project}/{lane}/t{n}\"",
+                    "task_branch = \"{lane}/t{n}\"",
+                );
+                tx.update_project(&project)
+            })
+            .unwrap();
+        sh(&landed.work, "git push -q origin dev:refs/heads/hull/t9");
+        landed.reclaim(NOW + 600);
+        assert!(
+            !landed.origin_branches().lines().any(|b| b == "hull/t9"),
+            "{}",
+            landed.origin_branches()
         );
     }
 
